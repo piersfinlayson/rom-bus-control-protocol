@@ -501,6 +501,7 @@ Commands in this group query the device for information. All commands in this gr
 | 0x06 | GET_PROTOCOL_VERSION | 0.1.0 | 0 | Requests the device to write the RBCP protocol version it implements into the response data section. See [GET_PROTOCOL_VERSION Response Format](#get_protocol_version-response-format). |
 | 0x07 | SLOT_PEEK | 0.1.0 | 5: A0=count, A1/A2/A3=24-bit address (little-endian), A4=slot | Requests the device to read one or more bytes from the specified RAM slot at the specified address and write them into the response data section. A count of zero indicates 256 bytes should be read. This command fails if there is insufficient space in the response data section to accommodate the requested bytes.  An A4 value of 0xAA is invalid and rejected. |
 | 0x08 | GET_BOOT_SLOT_INFO | 0.1.2 | 0 | Requests the device to report which flash slot it loaded at boot, and which RAM slot it loaded that image into. See [GET_BOOT_SLOT_INFO Response Format](#get_boot_slot_info-response-format). |
+| 0x09 | GET_SERVED_SLOT_INFO | 0.1.5 | 0 | Requests the device to report which RAM slot is active, and which flash slot is loaded into it. See [GET_SERVED_SLOT_INFO Response Format](#get_served_slot_info-response-format). |
 
 CMD 0xAA is reserved and must never be assigned.
 
@@ -869,11 +870,23 @@ The response data section begins immediately after the [response header](#respon
 
 | Offset | Size | Field | Description |
 |--------|------|-------|-------------|
-| 0 | 1 | flash_slot | Flash slot the device loaded at boot, or 0xFF where it loaded none or does not know. |
-| 1 | 1 | ram_slot | RAM slot it loaded that image into, or 0xFF on the same terms. |
+| 0 | 1 | flash_slot | The flash slot the device loaded at boot. 0xFF if the device didn't load a flash slot at boot, or if unknown. |
+| 1 | 1 | ram_slot | The RAM slot the device loaded that image into. 0xFF if the device didn't load a flash slot at boot, or if unknown. |
 | 2 | 2 | Reserved | Must be zero |
 
-Both fields describe the boot, and the device does not update them. A host that has since loaded a slot or switched slots knows what it did, so the device reports only what the host has no other way to learn.
+The device sets both fields at boot and doesn't subsequently change them. The active slot can change after boot, including through actions on another interface on the device, so use [GET_SERVED_SLOT_INFO](#get_served_slot_info-response-format) to find it.
+
+## GET_SERVED_SLOT_INFO Response Format
+
+The response data section begins immediately after the [response header](#response-header) at offset 8 within the back-channel region.
+
+| Offset | Size | Field | Description |
+|--------|------|-------|-------------|
+| 0 | 1 | flash_slot | The flash slot the active slot was loaded from. 0xFF if the active slot has been written to since it was loaded, or wasn't loaded from a flash slot. 0xFF if unknown. |
+| 1 | 1 | ram_slot | The active slot. 0xFF if unknown. |
+| 2 | 2 | Reserved | Must be zero |
+
+The responses the device writes into the back-channel region don't count as writes to the active slot.
 
 ## GET_NV_CAPABILITY Response Format
  
