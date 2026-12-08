@@ -1,0 +1,13 @@
+{
+    "id": "trs80-vcr-cmd",
+    "kind": "retro",
+    "name": "TRS-80 Model I Virtual Cassette Recorder (CMD)",
+    "description": "Use One ROM as a virtual cassette recorder (CMD version)",
+    "machine": "trs80-model1",
+    "zip": "trs80",
+    "build": "make",
+    "files": {
+        "casdrv.cmd": {},
+        "cassette_server.py": {}
+    }
+}

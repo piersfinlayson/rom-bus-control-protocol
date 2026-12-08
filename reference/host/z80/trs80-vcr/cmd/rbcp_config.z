@@ -1,0 +1,30 @@
+; rbcp_config.z — RBCP configuration for the TRS-80 Model I virtual cassette
+; Copyright (C) 2026 Piers Finlayson <piers@piers.rocks>
+;
+; One ROM serves Level II BASIC's ROM A as a 2364 at $0000-$1FFF.  The command
+; page and back channel are DustyBoot's, which launches CASDRV/CMD.
+
+CONFIG_ROM_BASE             equ $0000
+CONFIG_ROM_KB               equ 8
+
+; Both pages are in Level II BASIC's ROM.  Sessions run in RAM slot 1, so the
+; header and response data are written there.
+CONFIG_RBCP_CMD_PAGE_ABS    equ $0F00
+CONFIG_RBCP_BCH_ABS         equ $0E00
+CONFIG_RBCP_BCH_SIZE        equ 256
+
+; DustyBoot's values.  rbcp_choose_values inverts either one where slot 1
+; already holds it.
+CONFIG_RBCP_COMPLETE        equ $BB     ; inverse $44 = pending
+CONFIG_RBCP_STATUS_OK       equ $CC     ; inverse $33 = failed
+
+; Neither program leaves command-response mode with EXIT_CMD_RESP_RESTORE.
+CONFIG_RBCP_RESTORE         equ 0
+
+; A poll turn is 48 or 51 T-states, 27-29us at 1.774MHz, so $4000 turns is
+; about 0.45s.  0 waits forever.
+CONFIG_RBCP_POLL_TIMEOUT    equ $4000
+CONFIG_RBCP_TIMEOUT_RETRIES equ 3
+
+; DustyBoot's pause.  $0800 turns of 26 T-states is 30ms.
+CONFIG_RBCP_CMD_PAUSE       equ $0800

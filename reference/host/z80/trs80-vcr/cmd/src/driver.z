@@ -1,0 +1,371 @@
+; driver.z — CASDRV's cassette driver
+; Copyright (C) 2026 Piers Finlayson <piers@piers.rocks>
+;
+; Level II BASIC's cassette routines jump here once the installer has patched
+; them, and each reads or writes the cassette through cassette_server.py
+; instead.  The driver runs at the top of RAM.  The installer copies it there
+; and relocates it with the table tools/reloc.py makes from two assemblies at
+; different origins, so every reference to the driver's own code or data is a
+; relative jump or a 16-bit absolute address.
+;
+; The installer reads the drv_ symbols.  It stores the pipes, BASIC's byte at
+; SLOT_CHECK and the last seq at drv_pipe_out, drv_pipe_in, drv_basic and
+; drv_seq.  The ROM jumps to the entry points, and the driver occupies drv_end
+; bytes from its base.
+;
+; Each entry point runs on the driver's own stack.  A SYSTEM program can load
+; anywhere below the stack Level II leaves it, so nothing goes there.
+;
+; The cassette position cassette_server.py holds runs ahead of Level II's by
+; the bytes in the read buffer.
+
+CONFIG_RBCP_DISCOVERY       equ 0
+CONFIG_RBCP_SLOT_POKE       equ 0
+SESSION_TIMEOUT             equ 0
+DRV_STACK_SIZE              equ 64
+
+        include rbcp_config.z
+        include rbcp_defs.z
+        include casdrv_defs.z
+
+        org     @@0
+
+; ---------------------------------------------------------------------------
+; drv_motor_off — Level II $01F8, turn the cassette motor off
+; Clobbers: AF
+;
+; Ends a file being saved.
+; ---------------------------------------------------------------------------
+drv_motor_off:
+        ld      (caller_sp),sp
+        ld      sp,drv_stack
+        call    motor_off
+        jr      on_caller_stack
+
+; ---------------------------------------------------------------------------
+; drv_read_byte — Level II $0235, read a byte from the cassette
+; Out:      A = the byte
+; Clobbers: F
+;
+; A byte from the buffer doesn't use a stack.
+; ---------------------------------------------------------------------------
+drv_read_byte:
+        ld      a,(rd_left)
+        or      a
+        jr      z,rb_fill
+rb_take:
+        dec     a
+        ld      (rd_left),a
+        ld      (rb_hl),hl
+        ld      hl,(rd_ptr)
+        ld      a,(hl)
+        inc     hl
+        ld      (rd_ptr),hl
+        ld      hl,(rb_hl)
+        ret
+rb_fill:
+        ld      (caller_sp),sp
+        ld      sp,drv_stack
+        push    bc
+        push    de
+        push    hl
+        call    fill
+        pop     hl
+        pop     de
+        pop     bc
+        ld      sp,(caller_sp)
+        ld      a,(rd_left)
+        jr      rb_take
+
+; ---------------------------------------------------------------------------
+; drv_write_byte — Level II $0264, write a byte to the cassette
+; In:       A = the byte
+; Clobbers: nothing
+;
+; A byte with no leader before it starts a file.
+; ---------------------------------------------------------------------------
+drv_write_byte:
+        ld      (caller_sp),sp
+        ld      sp,drv_stack
+        call    write_byte
+        jr      on_caller_stack
+
+; ---------------------------------------------------------------------------
+; drv_write_leader — Level II $0287, write a leader and sync byte
+; Out:      A = CAS_SYNC, B = 0, flags as XOR A leaves them
+; Clobbers: nothing else
+;
+; Starts a file.  cassette_server.py writes the leader when it saves the file.
+; ---------------------------------------------------------------------------
+drv_write_leader:
+        ld      (caller_sp),sp
+        ld      sp,drv_stack
+        call    write_leader
+        jr      on_caller_stack
+
+; ---------------------------------------------------------------------------
+; drv_read_leader — Level II $0296, find the next leader and sync byte
+; Out:      A = STAR, Z set
+; Clobbers: nothing else
+;
+; FIND steps cassette_server.py back over the unread bytes in the buffer, so a
+; leader among them is found.  For SYSTEM it also sends the name typed, and
+; cassette_server.py finds that file.  SYSTEM reads past anything else on the
+; cassette looking for $55 and the name, but doesn't go back to the start of
+; the name when a match fails partway, so a BASIC program in the way can make
+; it miss the file.  Displays the two asterisks, as Level II does.
+drv_read_leader:
+        ld      (caller_sp),sp
+        ld      sp,drv_stack
+        call    read_leader
+        ; fall through
+
+on_caller_stack:
+        ld      sp,(caller_sp)
+        ret
+
+motor_off:
+        push    bc
+        push    de
+        push    hl
+        ld      a,(saving)
+        or      a
+        call    nz,finish_save
+        pop     hl
+        pop     de
+        pop     bc
+        ld      a,(PORT_SHADOW)
+        and     MOTOR_OFF_MASK
+        out     (PORT_CASSETTE),a
+        ld      (PORT_SHADOW),a
+        ret
+
+write_byte:
+        push    af
+        push    bc
+        push    de
+        push    hl
+        ld      c,a
+        ld      a,(saving)
+        or      a
+        jr      nz,wb_saving
+        push    bc
+        call    start_save
+        pop     bc
+wb_saving:
+        ld      hl,wr_count
+        ld      e,(hl)
+        inc     (hl)
+        ld      d,0
+        ld      hl,wbuf+CAS_FRAME_HEAD
+        add     hl,de
+        ld      (hl),c
+        ld      a,e
+        cp      WR_MAX-1
+        call    z,flush
+        pop     hl
+        pop     de
+        pop     bc
+        pop     af
+        ret
+
+write_leader:
+        push    bc
+        push    de
+        push    hl
+        ld      a,(saving)
+        or      a
+        call    nz,finish_save
+        call    start_save
+        pop     hl
+        pop     de
+        pop     bc
+        xor     a
+        ld      b,a
+        ld      a,CAS_SYNC
+        ret
+
+read_leader:
+        push    bc
+        push    de
+        push    hl
+        ld      hl,rd_left
+        ld      c,(hl)
+        ld      (hl),0
+rl_find:
+        pop     de                      ; the caller's HL
+        push    de
+        ld      hl,req_frame+CAS_FRAME_HEAD
+        ld      (hl),c
+        ld      b,1
+        call    system_name
+        ld      hl,req_frame+2
+        ld      (hl),CAS_FIND
+        inc     hl
+        ld      (hl),b
+        ld      hl,req_frame
+        call    request_frame
+        or      a
+        jr      z,rl_found
+        call    wait_tick               ; the cassette is empty
+        ld      c,0
+        jr      rl_find
+rl_found:
+        pop     hl
+        pop     de
+        pop     bc
+        ld      a,STAR
+        ld      (STAR_LEFT),a
+        ld      (STAR_RIGHT),a
+        cp      a
+        ret
+
+; ---------------------------------------------------------------------------
+; system_name — add SYSTEM's name to a FIND request, if SYSTEM called
+; In:       B = data bytes so far, DE = the caller's HL, HL = the last data
+;           byte
+; Out:      B = data bytes
+; Clobbers: AF, DE, HL
+; ---------------------------------------------------------------------------
+system_name:
+        push    hl
+        push    de
+        ld      hl,(caller_sp)
+        ld      e,(hl)
+        inc     hl
+        ld      d,(hl)
+        ld      hl,L2_SYSTEM_FIND_RET
+        or      a
+        sbc     hl,de
+        pop     de
+        pop     hl
+        ret     nz
+sn_next:
+        ld      a,(de)
+        or      a
+        ret     z
+        inc     de
+        inc     hl
+        ld      (hl),a
+        inc     b
+        ld      a,b
+        cp      1+L2_NAME_MAX
+        jr      c,sn_next
+        ret
+
+; ---------------------------------------------------------------------------
+; fill — read the next bytes of the cassette into the buffer
+; Clobbers: AF, BC, DE, HL
+;
+; Waits while the cassette is empty.
+; ---------------------------------------------------------------------------
+fill:
+        ld      a,CAS_READ
+        ld      b,1
+        ld      c,RD_MAX
+        call    short_frame
+        ld      de,rbuf
+        ld      c,RD_MAX
+        call    exchange
+        or      a
+        jr      nz,fill_got
+        call    wait_tick
+        jr      fill
+fill_got:
+        ld      (rd_left),a
+        ld      hl,rbuf
+        ld      (rd_ptr),hl
+        ret
+
+; ---------------------------------------------------------------------------
+; start_save  — START a file and mark it being saved
+; finish_save — send what is buffered, END the file and mark it saved
+; flush       — send what is buffered
+; Clobbers: AF, BC, DE, HL
+; ---------------------------------------------------------------------------
+start_save:
+        ld      a,CAS_START
+        ld      b,0
+        call    request1
+        ld      a,1
+        ld      (saving),a
+        ret
+
+finish_save:
+        call    flush
+        ld      a,CAS_END
+        ld      b,0
+        call    request1
+        xor     a
+        ld      (saving),a
+        ret
+
+flush:
+        ld      a,(wr_count)
+        or      a
+        ret     z
+        ld      (wbuf+3),a
+        ld      a,CAS_WRITE
+        ld      (wbuf+2),a
+        xor     a
+        ld      (wr_count),a
+        ld      hl,wbuf
+        jr      request_frame
+
+; ---------------------------------------------------------------------------
+; request1      — send a request with no data or one byte, whose reply is
+;                 one byte
+; request_frame — the same for the frame at HL
+; In:       A = op, B = data bytes (0 or 1), C = the data byte
+; Out:      A = the reply
+; Clobbers: AF, BC, DE, HL
+; ---------------------------------------------------------------------------
+request1:
+        call    short_frame
+request_frame:
+        ld      de,reply1
+        ld      c,1
+        call    exchange
+        ld      a,(reply1)
+        ret
+
+; short_frame — a frame in req_frame.  In as request1, out HL = the frame.
+; Clobbers HL.
+short_frame:
+        ld      hl,req_frame+2
+        ld      (hl),a
+        inc     hl
+        ld      (hl),b
+        inc     hl
+        ld      (hl),c
+        ld      hl,req_frame
+        ret
+
+saving:         defb 0                  ; non-zero between START and END
+wr_count:       defb 0                  ; bytes in wbuf
+rd_left:        defb 0                  ; bytes in rbuf not yet read
+rd_ptr:         defw 0                  ; the next of them
+
+        include rbcp.z
+        include session.z
+
+drv_pipe_out    equ sess_pipe_out
+drv_pipe_in     equ sess_pipe_in
+drv_basic       equ sess_basic
+drv_seq         equ tx_seq
+
+drv_code_end:
+
+; Not in the image.  The installer reserves the space.
+        include rbcp_vars.z
+caller_sp:      defs 2
+rb_hl:          defs 2
+reply1:         defs 1
+req_frame:      defs CAS_FRAME_EXTRA+1+L2_NAME_MAX     ; FIND's, the longest
+rbuf:           defs RD_MAX             ; READ's reply
+wbuf:           defs CAS_FRAME_EXTRA+WR_MAX     ; a WRITE request
+                defs DRV_STACK_SIZE
+drv_stack:
+drv_end:
+
+        end

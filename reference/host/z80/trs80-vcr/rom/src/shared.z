@@ -1,0 +1,80 @@
+; shared.z — the switch between the images
+; Copyright (C) 2026 Piers Finlayson <piers@piers.rocks>
+;
+; Both images include this file, so its bytes are the same in both.  A switch
+; changes every ROM byte the CPU reads next, so the instructions that send it
+; and the ones that run until it takes effect are here, at the same address in
+; each image.  So is sw_done, where image 2 returns to in image 1.
+;
+; The switch is sent in command-response mode, where only reads of the command
+; page are commands, so these instructions can be fetched from ROM A.
+
+; ---------------------------------------------------------------------------
+; switch — switch to another RAM slot with SWITCH_AND_EXIT, and return there
+; In:       D = the RAM slot, E = the byte at MARK in the image there, in
+;           command-response mode.  On the stack, the address to return to in
+;           that image.
+; Out:      returns in the other image, outside command-response mode
+; Clobbers: AF, B, C, HL
+;
+; SWITCH_AND_EXIT has no response, so the read at MARK is the only sign it
+; took effect.  It is sent again while MARK reads as this image, at most 256
+; polls apart.  One that arrives after the switch is outside command-response
+; mode and isn't a command.
+;
+; One ROM's plugin decodes the command from a ring of the last 64 reads of ROM
+; A and ROM B, and takes several microseconds to decode each read of ROM A.
+; This loop is fetched from ROM A, so the EX (SP),HLs slow it to a read about
+; every 7us, which leaves the plugin time to decode the command before the
+; ring wraps.
+; ---------------------------------------------------------------------------
+SW_PAD  equ 12                          ; EX (SP),HLs per poll, an even number
+
+        org     SHARED_A
+switch:
+        ld      hl,CONFIG_RBCP_CMD_PAGE_ABS+RBCP_GRP_CTRL
+        ld      c,(hl)
+        ld      l,RBCP_CTRL_SWITCH_AND_EXIT
+        ld      c,(hl)
+        ld      l,d
+        ld      c,(hl)
+sw_image:
+        rept    SW_PAD
+        ex      (sp),hl
+        endm
+        ld      a,(MARK)
+        cp      e
+        ret     z
+        djnz    sw_image
+        jr      switch
+        assert  $ <= $01F8
+        assert  (SW_PAD & 1) == 0
+
+; ---------------------------------------------------------------------------
+; sw_done — return from the operation, after switch to image 1
+; In:       on the stack, from the top: I to restore in A with IFF2 in P/V,
+;           then HL, DE, BC, AF and the return address
+; Out:      to the return address in image 1, with I, HL, DE, BC and AF
+;           restored, and interrupts enabled where IFF2 was set
+;
+; sw_keep_i — the same return, leaving I alone
+; ---------------------------------------------------------------------------
+        org     SHARED_B
+sw_done:
+        pop     af
+        ld      i,a
+        jr      sw_rest
+sw_keep_i:
+        pop     af
+sw_rest:
+        pop     hl
+        pop     de
+        pop     bc
+        jp      pe,sw_ei
+        pop     af
+        ret
+sw_ei:
+        pop     af
+        ei
+        ret
+        assert  $ <= L2_WRITE_TWICE

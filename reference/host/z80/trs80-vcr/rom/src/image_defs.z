@@ -1,0 +1,187 @@
+; image_defs.z — addresses and constants for both ROM images
+; Copyright (C) 2026 Piers Finlayson <piers@piers.rocks>
+;
+; Definitions only.  Include rbcp_config.z and rbcp_defs.z first.
+;
+; Image 1 is Level II BASIC with its cassette routines calling the switch to
+; image 2.  Image 2 is Level II BASIC with the cassette driver over EDIT, LIST,
+; LLIST, DELETE and the keyword names.  Image 1 is served except during a
+; cassette operation.  v1.2 and v1.3 are the same everywhere either image
+; changes, so one pair of patches works for both.
+
+; The version of both images.  A macro rather than an equ because it expands
+; to text.
+APP_VERSION macro
+        defb    "0.1.0"
+        endm
+
+; ---------------------------------------------------------------------------
+; Level II BASIC
+; ---------------------------------------------------------------------------
+L2_RESET            equ $0000
+L2_NMI              equ $0066
+L2_MOTOR_OFF        equ $01F8
+L2_READ_BYTE        equ $0235
+L2_WRITE_TWICE      equ $0261   ; CALL L2_WRITE_BYTE, kept in image 2
+L2_WRITE_BYTE       equ $0264
+L2_WRITE_LEADER     equ $0287
+L2_READ_LEADER      equ $0296
+
+; Where SYSTEM's call to $0293 returns.  $0293 goes on into L2_READ_LEADER
+; with HL at the name typed at *?, which ends in 0 and is compared up to
+; L2_NAME_MAX bytes.
+L2_SYSTEM_FIND_RET  equ $02D1
+L2_NAME_MAX         equ 6
+
+; Where every BASIC error goes, ON ERROR GOTO's included, once Level II has
+; reset its stack.  E is the error code.
+L2_ERROR            equ $19B4
+
+; Level II's stack at *?, below which the line buffer is free during a reset
+L2_RESET_SP         equ $4288
+
+PORT_CASSETTE       equ $FF
+PORT_SHADOW         equ $403D   ; Level II's copy of the last write to $FF
+MOTOR_OFF_MASK      equ $FB
+
+; The asterisks Level II displays while a cassette loads.  The driver toggles
+; bit 7 of the right-hand one while it waits for cassette_server.py.
+STAR_LEFT           equ $3C3E
+STAR_RIGHT          equ $3C3F
+STAR                equ '*'
+
+; ---------------------------------------------------------------------------
+; The images' layout.  Each range is free in the image or images it is listed
+; under.  tools/make_images.py stops on a patch outside them.
+; ---------------------------------------------------------------------------
+; Both images, identical bytes
+SHARED_A            equ $01D9   ; to $01F7, Level II's bit writer
+SHARED_B            equ $0238   ; to $0260, Level II's byte reader
+
+; Image 1.  Motor off returns to image 1, so none of these contains the address
+; after a call of it.
+I1_B1               equ $2BF8   ; to $2C1C, CSAVE after its leader
+I1_B2               equ $2C43   ; to $2C82, CLOAD after its leader
+I1_B3               equ $2C8A   ; to $2CA9, CLOAD?'s BAD
+I1_B4               equ $21AC   ; to $21BF, INPUT# after its leader
+I1_A1               equ $02D1   ; to $031C, SYSTEM's code
+I1_A2               equ $022C   ; to $0234, the asterisk's blink
+I1_A3               equ $0267   ; to $0283, Level II's byte writer
+
+; Image 2
+I2_B1               equ $2B29   ; to $2BF4, LIST, LLIST and DELETE
+I2_B2               equ $2E60   ; to $2FFA, EDIT
+I2_A1               equ $1690   ; to $172F, keyword names
+I2_A2               equ $1800   ; to $1821, keyword names
+I2_A3               equ $0267   ; to $0283, Level II's byte writer
+I2_A4               equ $0075   ; to $00FB, initialisation after power on
+I2_A5               equ $0674   ; to $06CB, power on
+I2_A6               equ $06D2   ; to $0707, power on's copy of $4000-$4035
+I2_A7               equ $1BC0   ; to $1C8F, the tokeniser, which uses the
+                                ; keyword names
+
+; ---------------------------------------------------------------------------
+; Bytes at the same address in both images
+; ---------------------------------------------------------------------------
+; Which image is served.  Image 1 has CALL loader there, image 2 JP.
+MARK                equ L2_READ_BYTE
+MARK_IMAGE1         equ $CD
+MARK_IMAGE2         equ $C3
+
+; Image 1's back channel.  One ROM writes the responses to image 1's
+; commands here in image 1, and the end of SWITCH_SLOT's response here in
+; image 2.  Both images have zeros here.
+LBCH                equ $029C
+LBCH_SIZE           equ 12
+
+; Image 2's identity, a CRC-16 of image 2 that tools/make_images.py writes
+; into both images.  The switch to image 2 compares image 1's copy with the
+; same bytes in image 2's RAM slot to check whether image 2 is loaded there.
+ST_ID               equ $028A   ; 2 bytes
+
+; ---------------------------------------------------------------------------
+; Image 2's state, changed with SLOT_POKE.  Image 2 stays in its RAM slot
+; between cassette operations, so this lasts until One ROM restarts.
+; ---------------------------------------------------------------------------
+ST_SEQ              equ $0299   ; the last request's seq, 0 before the first
+ST_AHEAD            equ $029A   ; bytes read ahead that FIND steps back over
+ST_SAVING           equ $029B   ; non-zero between START and END
+ST_R2               equ $028C   ; image 2's RAM slot
+ST_ENTRY_I          equ $02A8   ; I when the operation started
+
+; ---------------------------------------------------------------------------
+; Image 2's back channel.  I is REFRESH_PAGE plus the read position or the
+; write count.  A refresh cycle puts I on A8-A15, so I at $40 or above keeps
+; refresh cycles off the ROM.  A buffered byte is at RBUF_PAGE*256 + I.
+; ---------------------------------------------------------------------------
+DBCH                equ $1730
+DBCH_SIZE           equ 208
+RCOUNT              equ DBCH+8+RBCP_PIPE_READ_COUNT    ; bytes in RBUF
+RBUF                equ DBCH+16
+RBUF_PAGE           equ RBUF >> 8
+REFRESH_PAGE        equ RBUF & $FF
+WBUF                equ $1650   ; bytes written, before a WRITE
+
+; GET_SERVED_SLOT_INFO, which rbcp_defs.z doesn't define
+READ_GET_SERVED_SLOT_INFO equ $09
+
+PIPE_OUT            equ 0       ; One ROM's pipes
+PIPE_IN             equ 1
+
+; ---------------------------------------------------------------------------
+; Timing at 1.774MHz
+; ---------------------------------------------------------------------------
+; Response polls of 48 T-states each, about 0.45s in all
+POLL_TIMEOUT        equ $4000
+; Response polls in the switch to image 2, in turns of 256 polls of 42
+; T-states, about 0.45s in all
+LW_POLLS            equ 74
+; The pause after RBCP_RESET, as DustyBoot's.  Loops of 26 T-states, 30ms.
+RESET_PAUSE         equ $0800
+; The pause before a knock, 2ms.  After a command that ends outside
+; command-response mode, One ROM's plugin misses reads until it is ready for
+; the next knock.
+KNOCK_PAUSE         equ $0090
+; Readback polls after a SLOT_POKE sent outside a session, before it is sent
+; again.  51 T-states each, about 2ms in all.
+POKE_POLLS          equ 70
+; An empty poll waits 3.8ms.  The asterisk blinks every BLINK_POLLS empty
+; polls, about 0.2s, and the request is sent again after RESEND_BLINKS blinks,
+; about 1s.
+BLINK_POLLS         equ 50
+RESEND_BLINKS       equ 5
+; wait_blink's pause between blinks.  Loops of 26 T-states, about 0.1s.  While
+; the cassette is empty the driver waits about 0.2s at a time, blinking the
+; asterisk, outside a request.
+BLINK_PAUSE         equ $1A00
+
+; ---------------------------------------------------------------------------
+; cassette_server.py requests
+;
+; A request is CAS_FRAME, seq, op, n, n data bytes, then the
+; CRC-16/CCITT-FALSE of seq to the last data byte, high byte first.  A reply
+; is seq, n, then n data bytes.
+; ---------------------------------------------------------------------------
+CAS_FRAME           equ $FE
+CRC_POLY            equ $1021
+
+CAS_READ            equ $01     ; count, reply the bytes
+CAS_FIND            equ $02     ; unread bytes and SYSTEM's name, reply 0
+                                ; found or 1 empty cassette
+CAS_START           equ $03     ; reply 0
+CAS_WRITE           equ $04     ; the bytes, reply 0 or 1
+CAS_END             equ $05     ; reply 0 or 1
+CAS_HELLO           equ $06     ; reply 'T', 3
+
+CAS_SYNC            equ $A5     ; the byte after a leader
+
+; READ's count fills RBUF and keeps I below $100.
+RD_MAX              equ 255-REFRESH_PAGE
+WR_MAX              equ 64
+
+        assert RBUF+RD_MAX <= DBCH+DBCH_SIZE
+        assert 16+RD_MAX <= DBCH_SIZE
+        assert REFRESH_PAGE >= $40
+        assert (DBCH & 3) == 0 && (LBCH & 3) == 0
+        assert WBUF+WR_MAX <= I2_A1
+        assert MARK_IMAGE1 != MARK_IMAGE2

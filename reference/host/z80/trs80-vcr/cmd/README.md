@@ -1,0 +1,69 @@
+# TRS-80 Model I One Virtual Cassette Recorder
+
+Replaces the TRS-80's traditional cassette recorder with a PC/Mac/Linux
+machine plugged into your RBCP capable ROM emulator's USB port. It is faster,
+more reliable and more convient than a real cassette recorder.
+
+There are two parts:
+- `CASDRV` runs on the TRS-80 and redirects Level II BASIC's cassette routines
+  to use One ROM's USB port as the file transport.
+- `cassette_server.py` runs on the USB host and serving .CAS files.
+
+It supports all Level II BASIC's cassette commands: `CLOAD`, `CLOAD?`,
+`CSAVE`, `SYSTEM`, `INPUT#-1`, `PRINT#-1`.
+
+## One ROM
+
+When using One ROM as the RBCP capable ROM emulator, it requires the USB
+plugin, and host-control plugin v0.1.3 or later.  The easiest way to program
+One ROM for the TRS-80 is with
+[DustyBoot](https://dustysvintageworkshop.com/dustyboot-downloads.html).
+
+1. Add `casdrv.cmd` to DustyBoot as a CMD program.
+2. Use Dustyboot to program One ROM.
+3. Start `cassette_server.py` on the USB host with the `.CAS` files to serve.
+4. Select `CASDRV` from DustyBoot's menu.
+
+```
+./cassette_server.py --save saved-files /dev/ttyACM0 first.cas second.cas
+```
+
+`cassette_server.py` creates a virutal cassette with the files provided and serves
+it as a loop.
+
+`CSAVE` and `PRINT#-1` write a new file to the --save directory.  It is
+automatically added to the end of the cassette being served.
+
+## Limitations
+
+- `CASDRV` uses the top of RAM, so BASIC programs that require almost all of
+  the RAM may run out of memory with `CASDRV` loaded.
+- A `SYSTEM` program that loads into the top of RAM overwrites `CASDRV` and
+  crashes.
+- A program with its own cassette loading routines will continue to use a
+  real cassette recorder.
+
+## Dependencies
+
+- [zmac and Python 3](../../README.md#requirements)
+- pyserial
+
+## Building
+
+```
+make
+```
+
+## Testing
+
+[`test/`](test/README.md) runs `CASDRV` on an emulated TRS-80 Model I in MAME,
+with an emulated One ROM and `cassette_server.py`.
+
+It requires:
+- MAME
+- the Model I's [ROMs](https://github.com/RetroStack/TRS-80-Model-I-System-ROMs)
+- `.CAS` files
+
+```
+test/casdrv.sh <model1-rom-dir> <trs80-zip-dir> <skipped.cas> <wanted.cas> <basic.cas>
+```

@@ -1,0 +1,20 @@
+; rbcp_config.z — RBCP configuration for the TRS-80 Model I Virtual Cassette
+; Recorder ROM
+; Copyright (C) 2026 Piers Finlayson <piers@piers.rocks>
+;
+; One ROM serves Level II BASIC's ROM A as a 2364 at $0000-$1FFF and ROM B as
+; a second 2364 at $2000.  Only ROM A is watched for commands.  The command
+; page is DustyBoot's.  The images' back channels are in src/image_defs.z.
+
+CONFIG_ROM_BASE             equ $0000
+CONFIG_ROM_KB               equ 8
+
+CONFIG_RBCP_CMD_PAGE_ABS    equ $0F00
+
+; rbcp_defs.z's assertions require these.  Neither image uses them.
+CONFIG_RBCP_BCH_ABS         equ $1730
+CONFIG_RBCP_BCH_SIZE        equ 208
+
+; DustyBoot's values
+CONFIG_RBCP_COMPLETE        equ $BB
+CONFIG_RBCP_STATUS_OK       equ $CC

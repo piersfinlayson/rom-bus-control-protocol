@@ -1,0 +1,1040 @@
+; image2.z — the patches that make image 2, the cassette driver
+; Copyright (C) 2026 Piers Finlayson <piers@piers.rocks>
+;
+; Image 1 switches to this image when a cassette operation starts,
+; and the driver switches back when the operation turns the motor off.  In
+; between, Level II's cassette routines read and write the cassette through
+; cassette_server.py.
+;
+; The driver doesn't use RAM except the caller's stack, where it saves the
+; registers and builds each request.  Between calls I contains REFRESH_PAGE plus
+; the read position or write count.  Anything else kept between calls is in
+; this image's own bytes, written with SLOT_POKE:
+;   - WBUF, the bytes written
+;   - the ST_ bytes
+; One ROM writes responses into the image's back channels.  The cassette's
+; bytes arrive in RBUF.
+;
+; The driver opens a session for each request.  Between requests BASIC runs
+; with the device waiting for a knock.  The knock and any command sent outside
+; a session must come from ROM B, because every ROM A read is then part of the
+; command.
+;
+; In a session the driver runs from ROM B too.  One ROM's plugin decodes
+; commands from a ring of the last 64 reads of ROM A and ROM B, and takes
+; several microseconds to decode each read of ROM A, so code fetched from ROM
+; A in a session would overwrite a command before the plugin decoded it.
+;
+; tools/make_images.py writes these bytes over Level II's.
+
+        include rbcp_config.z
+        include rbcp_defs.z
+        include image_defs.z
+
+        include shared.z
+
+; SAVE_REGS — save the registers on the caller's stack.  The stack then
+; contains, from the top, I and IFF2, HL, DE, BC, AF and the caller's return
+; address.  sw_keep_i restores them.
+SAVE_REGS macro
+        push    af
+        push    bc
+        push    de
+        push    hl
+        ld      a,i                     ; P/V = IFF2
+        push    af
+        di
+        endm
+SAVED_HL    equ 2
+SAVED_B     equ 7
+SAVED_F     equ 8
+SAVED_A     equ 9
+SAVED_RET   equ 10
+
+; Flags as Level II's routines leave them
+FLAGS_XOR_A equ $44                     ; Z and P/V
+FLAGS_CP_EQ equ $42                     ; Z and N
+
+; ---------------------------------------------------------------------------
+; Level II's entry points
+; ---------------------------------------------------------------------------
+        org     L2_RESET
+        jp      drv_reset
+        org     L2_NMI
+        jp      drv_nmi
+        org     L2_MOTOR_OFF
+        jp      drv_motor_off
+        org     L2_ERROR
+        jp      drv_error
+        org     L2_READ_BYTE
+        jp      drv_read_byte
+        org     L2_WRITE_BYTE
+        jp      drv_write_byte
+        org     L2_WRITE_LEADER
+        jp      drv_write_leader
+        org     L2_READ_LEADER
+        jp      drv_read_leader
+
+; ---------------------------------------------------------------------------
+; State and back channels, as the image starts
+; ---------------------------------------------------------------------------
+        org     ST_ID
+        defw    0                       ; tools/make_images.py writes it
+        org     ST_R2
+        defb    0
+        org     ST_SEQ
+        defb    0                       ; ST_SEQ
+        defb    0                       ; ST_AHEAD
+        defb    0                       ; ST_SAVING
+        assert  $ == LBCH
+        defs    LBCH_SIZE,0
+        assert  $ == ST_ENTRY_I
+        defb    0
+        org     DBCH
+        defs    DBCH_SIZE,0             ; RCOUNT 0, so the first read fills RBUF
+
+; ===========================================================================
+; ROM B, over LIST, LLIST and DELETE
+; ===========================================================================
+        org     I2_B1
+
+
+; ---------------------------------------------------------------------------
+; d_send — send bytes as reads of the command page
+; In:       HL = first byte, B = count
+; Out:      HL = the byte after the last
+; Clobbers: AF, B, DE
+;
+; Here in ROM B because outside command-response mode every read of ROM A is
+; part of the command, instruction fetches included.  The bytes are in ROM B
+; or RAM for the same reason.
+; ---------------------------------------------------------------------------
+d_send:
+        ld      d,high(CONFIG_RBCP_CMD_PAGE_ABS)
+ds_loop:
+        ld      e,(hl)
+        ld      a,(de)
+        inc     hl
+        djnz    ds_loop
+        ret
+
+; RBCP_RESET, which resets the device in either mode after any part of a
+; command
+d_aa:
+        rept    10
+        defb    RBCP_RESET_MARKER
+        endm
+D_AA_LEN equ $-d_aa
+
+; Knock, then ENTER_CMD_RESP with the driver's back channel
+d_enter:
+        defb    RBCP_KNOCK_0,RBCP_KNOCK_1,RBCP_KNOCK_2
+        defb    RBCP_KNOCK_3,RBCP_KNOCK_4,RBCP_KNOCK_5
+        defb    RBCP_GRP_CTRL,RBCP_CTRL_ENTER_CMD_RESP
+        defb    high(CONFIG_RBCP_CMD_PAGE_ABS),0
+        defb    low(DBCH),high(DBCH),0
+        defb    low(DBCH_SIZE),high(DBCH_SIZE)
+        defb    RBCP_COMPLETE,RBCP_STATUS_OK
+D_ENTER_LEN equ $-d_enter
+
+; ---------------------------------------------------------------------------
+; d_open  — open a session with the driver's back channel
+; d_reset — RBCP_RESET and pause
+; Clobbers: AF, BC, DE, HL
+;
+; d_open pauses before the knock, and resets and tries again until it
+; succeeds.
+; ---------------------------------------------------------------------------
+d_open:
+        ld      bc,KNOCK_PAUSE
+        call    dr_pause
+        ld      a,(DBCH+2)
+        ld      c,a
+        ld      hl,d_enter
+        ld      b,D_ENTER_LEN
+        call    d_send
+        call    d_wait
+        ret     nc
+        call    d_reset
+        jr      d_open
+
+d_reset:
+        ld      hl,d_aa
+        ld      b,D_AA_LEN
+        call    d_send
+        ld      bc,RESET_PAUSE
+dr_pause:
+        dec     bc
+        ld      a,b
+        or      c
+        jr      nz,dr_pause
+        ret
+
+; ---------------------------------------------------------------------------
+; poke_slot — write a byte of this image with SLOT_POKE, without a session
+; In:       E = the byte, BC = its address, D = this image's RAM slot
+; Clobbers: AF, HL
+;
+; SLOT_POKE has no response outside a session, so the byte is read back.  The
+; command is sent again until the byte reads back, with an RBCP_RESET after
+; every POKE_TRIES sends.
+; ---------------------------------------------------------------------------
+POKE_TRIES  equ 4
+
+poke_slot:
+        ld      a,(bc)
+        cp      e
+        ret     z
+        ld      a,POKE_TRIES
+ps_try:
+        push    af
+        push    bc
+        push    de
+        ; The knock and SLOT_POKE, pushed two bytes at a time from the end.
+        ; The 0 before the knock pads them to an even length and isn't part
+        ; of a command.
+        ld      h,d
+        ld      l,0
+        push    hl                      ; 0, slot
+        push    bc                      ; address
+        ld      h,e
+        push    hl                      ; 0, byte
+        ld      hl,(RBCP_GRP_MODIFY << 8) | RBCP_KNOCK_5
+        push    hl
+        ld      hl,(RBCP_KNOCK_4 << 8) | RBCP_KNOCK_3
+        push    hl
+        ld      hl,(RBCP_KNOCK_2 << 8) | RBCP_KNOCK_1
+        push    hl
+        ld      hl,RBCP_KNOCK_0 << 8
+        push    hl
+        ld      hl,0
+        add     hl,sp
+        ld      b,14
+        call    d_send
+        ld      hl,14
+        add     hl,sp
+        ld      sp,hl
+        pop     de
+        pop     bc
+        ld      l,POKE_POLLS
+ps_poll:
+        ld      a,(bc)
+        cp      e
+        jr      z,ps_done
+        dec     l
+        jr      nz,ps_poll
+        pop     af
+        dec     a
+        jr      nz,ps_try
+        push    bc
+        push    de
+        call    d_reset
+        pop     de
+        pop     bc
+        jr      poke_slot
+ps_done:
+        pop     af
+        ret
+
+; ---------------------------------------------------------------------------
+; pipe_info — GET_PIPE_INFO for the IN pipe
+; Out:      A = bytes waiting, or carry set as d_wait
+; Clobbers: AF, C, DE
+; ---------------------------------------------------------------------------
+pipe_info:
+        call    d_begin
+        ld      a,RBCP_GRP_PIPES
+        call    pg
+        ld      a,RBCP_PIPES_GET_PIPE_INFO
+        call    pg
+        ld      a,PIPE_IN
+        call    pg
+        call    d_wait
+        ld      a,(DBCH+8+RBCP_PIPE_INFO_WAITING)
+        ret
+
+; ---------------------------------------------------------------------------
+; pipe_read — PIPE_READ from the IN pipe into RBUF
+; In:       A = the count
+; Out:      as d_wait
+; Clobbers: AF, C, DE
+; ---------------------------------------------------------------------------
+pipe_read:
+        push    af
+        call    d_begin
+        ld      a,RBCP_GRP_PIPES
+        call    pg
+        ld      a,RBCP_PIPES_PIPE_READ
+        call    pg
+        pop     af
+        call    pg
+        ld      a,PIPE_IN
+        call    pg
+        jp      d_wait
+
+        assert  $ <= $2BF5
+
+; ===========================================================================
+; ROM B, over EDIT
+; ===========================================================================
+        org     I2_B2
+
+; ---------------------------------------------------------------------------
+; exchange — send the request at IX and wait for its reply
+; In:       IX as request sets it, with the op, n and data in the frame
+; Out:      A = the reply's data length, with the data at RBUF
+; Clobbers: F, BC, DE, HL
+;
+; The frame uses the next seq, which goes in ST_SEQ before the frame is sent.
+; It is sent again with the same seq after an RBCP failure and after about
+; 1s without the reply.  A reply with another seq, or more data than wanted,
+; is discarded with anything else in the IN pipe, and the request is sent
+; again.
+; ---------------------------------------------------------------------------
+exchange:
+        ld      a,(ST_SEQ)
+        inc     a
+        jr      nz,tx_seq
+        inc     a                       ; 0 is ST_SEQ before any request
+tx_seq:
+        ld      (ix+F_SEQ),a
+        ld      (ix+F_SYNC),CAS_FRAME
+        ld      a,(ix+F_N)
+        add     a,3
+        ld      c,a
+        push    ix
+        pop     hl
+        ld      de,F_SEQ
+        add     hl,de
+        ex      de,hl
+        ld      hl,$FFFF
+tx_crc:
+        ld      a,(de)
+        inc     de
+        call    crc_byte
+        dec     c
+        jr      nz,tx_crc
+        ex      de,hl
+        ld      (hl),d
+        inc     hl
+        ld      (hl),e
+        ld      a,(ix+F_N)
+        add     a,6
+        ld      (ix+V_LEN),a
+        ld      (ix+V_BLINK),c          ; 0
+        ld      e,(ix+F_SEQ)
+        ld      bc,ST_SEQ
+        call    poke_image2
+        jr      tx_open
+tx_fail:
+        call    d_reset
+tx_open:
+        call    d_open
+tx_again:
+        call    pipe_info
+        jr      c,tx_fail
+        or      a
+        jr      z,tx_drained
+        cp      RD_MAX+1
+        jr      c,tx_drain
+        ld      a,RD_MAX
+tx_drain:
+        call    pipe_read
+        jr      c,tx_fail
+        jr      tx_again
+tx_drained:
+        ld      (ix+V_SENT),a
+        ld      (ix+V_IDLE),BLINK_POLLS
+        ld      (ix+V_RESEND),RESEND_BLINKS
+tx_chunk:
+        ld      a,(ix+V_LEN)
+        sub     (ix+V_SENT)
+        cp      RBCP_PIPE_WRITE_MAX
+        jr      c,tx_count
+        ld      a,RBCP_PIPE_WRITE_MAX
+tx_count:
+        ld      (ix+V_N),a
+        call    d_begin
+        ld      a,RBCP_GRP_PIPES
+        call    pg
+        ld      a,RBCP_PIPES_PIPE_WRITE
+        call    pg
+        push    ix
+        pop     hl
+        ld      a,(ix+V_SENT)
+        add     a,F_SYNC
+        ld      e,a
+        ld      d,0
+        add     hl,de
+        ld      b,RBCP_PIPE_WRITE_MAX
+tx_byte:
+        ld      a,(hl)
+        call    pg
+        inc     hl
+        djnz    tx_byte
+        ld      a,PIPE_OUT
+        call    pg
+        ld      a,(ix+V_N)
+        call    pg
+        call    d_wait
+        jr      nc,tx_sent
+        jr      z,tx_fail               ; no response
+        call    tx_empty                ; the pipe is full
+        jr      tx_chunk
+tx_sent:
+        ld      a,(ix+V_SENT)
+        add     a,(ix+V_N)
+        ld      (ix+V_SENT),a
+        cp      (ix+V_LEN)
+        jr      c,tx_chunk
+        ld      a,2
+        call    tx_wait_in
+        ld      a,2
+        call    pipe_read
+        jp      c,tx_fail
+        ld      a,(RBUF)
+        cp      (ix+F_SEQ)
+        jp      nz,tx_again
+        ld      a,(ix+V_MAX)
+        ld      hl,RBUF+1
+        cp      (hl)
+        jp      c,tx_again
+        ld      a,(hl)
+        ld      (ix+V_N),a
+        or      a
+        jr      z,tx_done
+        call    tx_wait_in
+        ld      a,(ix+V_N)
+        call    pipe_read
+        jp      c,tx_fail
+tx_done:
+        ld      hl,CONFIG_RBCP_CMD_PAGE_ABS+RBCP_GRP_CTRL
+        ld      a,(hl)
+        ld      l,RBCP_CTRL_EXIT_CMD_RESP_SILENT
+        ld      a,(hl)
+        bit     0,(ix+V_BLINK)
+        call    nz,blink
+        ld      a,(ix+V_N)
+        ret
+
+; tx_wait_in — wait for A bytes in the IN pipe.  Returns once they are there.
+; Otherwise it drops its return address and jumps to tx_again or tx_fail.
+tx_wait_in:
+        ld      (ix+V_NEED),a
+tn_poll:
+        call    pipe_info
+        jr      c,tn_fail
+        cp      (ix+V_NEED)
+        ret     nc
+        call    tx_empty
+        jr      z,tn_poll
+        pop     hl
+        jp      tx_again
+tn_fail:
+        pop     hl
+        jp      tx_fail
+
+; ---------------------------------------------------------------------------
+; d_wait — wait for the response to the command just sent
+; In:       C = the token's low byte before the command
+; Out:      carry clear where the device reported success.  Carry set with Z
+;           clear where it reported failure, or with Z set where it didn't
+;           finish within POLL_TIMEOUT.
+; Clobbers: AF, DE
+; ---------------------------------------------------------------------------
+d_wait:
+        ld      de,POLL_TIMEOUT
+dw_loop:
+        ld      a,(DBCH+2)
+        cp      c
+        jr      z,dw_next
+        ld      a,(DBCH+4)
+        cp      RBCP_COMPLETE
+        jr      nz,dw_next
+        ld      a,(DBCH+5)
+        cp      RBCP_STATUS_OK
+        ret     z
+        scf
+        ret
+dw_next:
+        dec     de
+        ld      a,d
+        or      e
+        jr      nz,dw_loop
+        scf
+        ret
+
+; ---------------------------------------------------------------------------
+; d_close — open a session and switch to image 1 in it
+; In:       on the stack, the address switch returns to in image 1
+; Out:      there, through switch
+; ---------------------------------------------------------------------------
+d_close:
+        call    d_open
+        ld      a,(ST_R2)
+        xor     1
+        ld      d,a
+        ld      e,MARK_IMAGE1
+        jp      switch
+
+; ---------------------------------------------------------------------------
+; tx_empty — count a poll that found nothing, and wait about 3.8ms
+; Out:      Z clear once the request is due to be sent again
+; Clobbers: AF, B, HL
+; ---------------------------------------------------------------------------
+tx_empty:
+        ld      b,0
+te_wait1:
+        djnz    te_wait1
+te_wait2:
+        djnz    te_wait2
+        dec     (ix+V_IDLE)
+        jr      nz,te_more
+        ld      (ix+V_IDLE),BLINK_POLLS
+        call    blink
+        dec     (ix+V_RESEND)
+        jr      nz,te_more
+        ld      (ix+V_RESEND),RESEND_BLINKS
+        or      1
+        ret
+te_more:
+        xor     a
+        ret
+
+; ---------------------------------------------------------------------------
+; blink      — toggle bit 7 of the right-hand asterisk, counting in V_BLINK
+; wait_blink — blink twice over about 0.2s, outside a request
+; Clobbers: AF, HL, and B and DE for wait_blink
+; ---------------------------------------------------------------------------
+blink:
+        inc     (ix+V_BLINK)
+toggle:
+        ld      hl,STAR_RIGHT
+        ld      a,(hl)
+        xor     $80
+        ld      (hl),a
+        ret
+
+wait_blink:
+        call    toggle
+        call    wb_wait
+        call    toggle
+wb_wait:
+        ld      de,BLINK_PAUSE
+wb_loop:
+        dec     de
+        ld      a,d
+        or      e
+        jr      nz,wb_loop
+        ret
+
+; ---------------------------------------------------------------------------
+; pg — send A as a read of the command page
+; Clobbers: A
+; ---------------------------------------------------------------------------
+pg:
+        push    hl
+        ld      h,high(CONFIG_RBCP_CMD_PAGE_ABS)
+        ld      l,a
+        ld      a,(hl)
+        pop     hl
+        ret
+
+; ---------------------------------------------------------------------------
+; d_begin — keep the token's low byte before a command, for d_wait
+; Out:      C = the byte
+; Clobbers: A
+; ---------------------------------------------------------------------------
+d_begin:
+        ld      a,(DBCH+2)
+        ld      c,a
+        ret
+
+        assert  $ <= $2FFB
+
+; ===========================================================================
+; ROM A, over the tokeniser
+; ===========================================================================
+        org     I2_A7
+
+; ---------------------------------------------------------------------------
+; request   — send cassette_server.py a request and wait for its reply
+; request_e — the same with E before the bytes at HL
+; In:       A = op, B = bytes at HL (0 to WR_MAX), C = most reply data
+;           wanted, E = request_e's byte
+; Out:      A = the reply's data length, with the data at RBUF
+; Clobbers: F, BC, DE, HL
+;
+; The request is built on the stack, with IX at its variables.  It waits until
+; the reply arrives, as Level II waits for a cassette.
+; ---------------------------------------------------------------------------
+V_MAX       equ 0                       ; most reply data wanted, from C
+V_IDLE      equ 1                       ; empty polls to the next blink
+V_RESEND    equ 2                       ; blinks left before the request is sent again
+V_BLINK     equ 3                       ; blinks, odd with the asterisk toggled
+V_SENT      equ 4                       ; frame bytes sent
+V_LEN       equ 5                       ; frame bytes
+V_N         equ 6                       ; PIPE_WRITE's or the reply's count
+V_NEED      equ 7                       ; IN bytes waited for
+F_SYNC      equ 8                       ; the frame, CAS_FRAME first
+F_SEQ       equ 9
+F_OP        equ 10
+F_N         equ 11
+F_DATA      equ 12
+FRAME_SIZE  equ F_DATA+WR_MAX+2
+
+request0:
+        ld      b,0
+        ld      c,1
+        ; fall through
+request:
+        ld      d,0
+        jr      rq_build
+request_e:
+        ld      d,1
+rq_build:
+        push    ix
+        ld      ix,-FRAME_SIZE
+        add     ix,sp
+        ld      sp,ix
+        ld      (ix+V_MAX),c
+        ld      (ix+F_OP),a
+        ld      (ix+F_DATA),e
+        ld      a,b
+        add     a,d
+        ld      (ix+F_N),a
+        push    hl
+        push    ix
+        pop     hl
+        ld      a,F_DATA
+        add     a,d
+        ld      e,a
+        ld      d,0
+        add     hl,de
+        ex      de,hl
+        pop     hl
+        ld      a,b
+        or      a
+        jr      z,rq_send
+        ld      c,b
+        ld      b,0
+        ldir
+rq_send:
+        call    exchange
+        ld      hl,FRAME_SIZE
+        add     hl,sp
+        ld      sp,hl
+        pop     ix
+        ret
+
+; ---------------------------------------------------------------------------
+; fill        — read the next bytes of the cassette into RBUF
+; start_save  — START a file and mark it being saved
+; finish_save — send what is buffered, END the file and mark it saved
+; flush       — send what is buffered
+; hello       — HELLO, which clears cassette_server.py's record of the last
+;               request
+; Clobbers: AF, BC, DE, HL
+;
+; fill waits while the cassette is empty.  All but hello leave I at
+; REFRESH_PAGE, the start of RBUF or an empty WBUF.
+; ---------------------------------------------------------------------------
+fill:
+        ld      a,CAS_READ
+        ld      b,0
+        ld      c,RD_MAX
+        ld      e,c
+        call    request_e
+        or      a
+        jr      nz,set_i
+        call    wait_blink
+        jr      fill
+
+start_save:
+        ld      a,CAS_START
+        call    request0
+        ld      e,1
+ss_mark:
+        ld      bc,ST_SAVING
+        call    poke_image2
+        jr      set_i
+
+finish_save:
+        call    flush
+        ld      a,CAS_END
+        call    request0
+        ld      e,0
+        jr      ss_mark
+
+flush:
+        ld      a,i
+        sub     REFRESH_PAGE
+        ret     z
+        ld      b,a
+        ld      a,CAS_WRITE
+        ld      c,1
+        ld      hl,WBUF
+        call    request
+set_i:
+        ld      a,REFRESH_PAGE
+        ld      i,a
+        ret
+
+hello:
+        ld      a,CAS_HELLO
+        ld      b,0
+        ld      c,2
+        jp      request
+
+        assert  $ <= $1C90
+
+; ===========================================================================
+; ROM A, over the initialisation after power on
+; ===========================================================================
+        org     I2_A4
+
+; ---------------------------------------------------------------------------
+; drv_read_leader — Level II $0296, find the next leader and sync byte
+; Out:      A = STAR, Z set
+; Clobbers: nothing else
+;
+; FIND steps cassette_server.py back over the bytes read ahead, so a leader
+; among them is found.  For SYSTEM it also sends the name typed, and
+; cassette_server.py finds that file.  Displays the two asterisks, as Level
+; II does.
+; ---------------------------------------------------------------------------
+drv_read_leader:
+        SAVE_REGS
+rl_find:
+        call    unread
+        ld      e,a
+        ld      hl,SAVED_RET
+        add     hl,sp
+        ld      a,(hl)
+        inc     hl
+        ld      h,(hl)
+        ld      l,a
+        ld      bc,L2_SYSTEM_FIND_RET
+        or      a
+        sbc     hl,bc
+        ld      b,0
+        jr      nz,rl_send
+        ld      hl,SAVED_HL
+        add     hl,sp
+        ld      a,(hl)
+        inc     hl
+        ld      h,(hl)
+        ld      l,a                     ; SYSTEM's name
+        push    hl
+rl_name:
+        ld      a,(hl)
+        or      a
+        jr      z,rl_named
+        inc     hl
+        inc     b
+        ld      a,b
+        cp      L2_NAME_MAX
+        jr      c,rl_name
+rl_named:
+        pop     hl
+rl_send:
+        ld      a,CAS_FIND
+        ld      c,1
+        call    request_e
+        ld      e,0
+        ld      bc,ST_AHEAD
+        call    poke_image2
+        call    rbuf_empty
+        ld      a,(RBUF)
+        or      a
+        jr      z,rl_found
+        call    wait_blink              ; the cassette is empty
+        jr      rl_find
+rl_found:
+        ld      a,STAR
+        ld      (STAR_LEFT),a
+        ld      (STAR_RIGHT),a
+        ld      hl,SAVED_F
+        add     hl,sp
+        ld      (hl),FLAGS_CP_EQ
+        inc     hl
+        ld      (hl),a
+        jp      sw_keep_i
+
+; ---------------------------------------------------------------------------
+; unread — the bytes read ahead of Level II, for FIND
+; Out:      A = ST_AHEAD plus the bytes left in RBUF
+; Clobbers: F, C
+; ---------------------------------------------------------------------------
+unread:
+        ld      a,i
+        ld      c,a
+        ld      a,(RCOUNT)
+        add     a,REFRESH_PAGE
+        sub     c
+        ld      c,a
+        ld      a,(ST_AHEAD)
+        add     a,c
+        ret
+
+; ---------------------------------------------------------------------------
+; rbuf_empty — set the read position to the end of RBUF
+; Clobbers: AF
+; ---------------------------------------------------------------------------
+rbuf_empty:
+        ld      a,(RCOUNT)
+        add     a,REFRESH_PAGE
+        ld      i,a
+        ret
+
+; ---------------------------------------------------------------------------
+; poke_image2 — poke_slot into this image's RAM slot
+; In:       E = the byte, BC = its address
+; Clobbers: AF, D, HL
+; ---------------------------------------------------------------------------
+poke_image2:
+        ld      a,(ST_R2)
+        ld      d,a
+        jp      poke_slot
+
+        assert  $ <= $00FC
+
+; ===========================================================================
+; ROM A, over the keyword names between WBUF and DBCH
+; ===========================================================================
+        org     I2_A1
+
+; ---------------------------------------------------------------------------
+; drv_error — Level II $19B4, a BASIC error during a cassette operation
+; Out:      to L2_ERROR in image 1, with the registers but AF as they were
+;
+; Turns the motor off, as Level II does before READY, so the error is handled
+; in image 1, where EDIT and LIST are.
+; ---------------------------------------------------------------------------
+drv_error:
+        push    hl
+        ld      hl,L2_ERROR
+        ex      (sp),hl
+        jp      drv_motor_off
+
+; ---------------------------------------------------------------------------
+; drv_motor_off — Level II $01F8, turn the cassette motor off
+; Clobbers: AF
+;
+; Ends a file being saved, then switches to image 1.
+; ---------------------------------------------------------------------------
+drv_motor_off:
+        SAVE_REGS
+        ld      a,(ST_SAVING)
+        or      a
+        jr      z,mo_read
+        call    finish_save
+        call    rbuf_empty
+mo_read:
+        call    unread
+        ld      e,a
+        ld      bc,ST_AHEAD
+        call    poke_image2
+        ld      a,(PORT_SHADOW)
+        and     MOTOR_OFF_MASK
+        out     (PORT_CASSETTE),a
+        ld      (PORT_SHADOW),a
+        pop     af
+        ld      a,(ST_ENTRY_I)
+        push    af
+        ; fall through
+
+; ---------------------------------------------------------------------------
+; to_image1 — switch to image 1 and return through sw_done
+; In:       the stack as SAVE_REGS leaves it, with I to restore in place of
+;           the I saved
+; ---------------------------------------------------------------------------
+to_image1:
+        ld      bc,sw_done
+        push    bc                      ; where switch returns, in image 1
+        jp      d_close
+
+; ---------------------------------------------------------------------------
+; drv_nmi   — Level II $0066, RESET
+; drv_reset — Level II $0000
+;
+; Switch to image 1 and go to the same address there, ending the operation
+; where it is.  SP is set to L2_RESET_SP because SP may be anywhere at a
+; RESET.
+; ---------------------------------------------------------------------------
+drv_nmi:
+        ld      hl,L2_NMI
+        jr      rec
+drv_reset:
+        ld      hl,L2_RESET
+rec:
+        di
+        ld      sp,L2_RESET_SP
+        push    hl                      ; the return address
+        push    hl                      ; AF, BC, DE and HL, which don't matter
+        push    hl
+        push    hl
+        push    hl
+        ld      a,(ST_ENTRY_I)
+        ld      b,a
+        ld      c,0                     ; IFF2 clear
+        push    bc
+        ld      a,REFRESH_PAGE
+        ld      i,a
+        jr      to_image1
+
+; ---------------------------------------------------------------------------
+; drv_write_leader — Level II $0287, write a leader and sync byte
+; Out:      A = CAS_SYNC, B = 0, flags as XOR A leaves them
+; Clobbers: nothing else
+;
+; Starts a file.  cassette_server.py writes the leader when it saves the file.
+; ---------------------------------------------------------------------------
+drv_write_leader:
+        SAVE_REGS
+        ld      a,(ST_SAVING)
+        or      a
+        call    nz,finish_save
+        call    start_save
+        ld      hl,SAVED_B
+        add     hl,sp
+        ld      (hl),0
+        inc     hl
+        ld      (hl),FLAGS_XOR_A
+        inc     hl
+        ld      (hl),CAS_SYNC
+        jp      sw_keep_i
+
+        assert  $ <= $1730
+
+; ===========================================================================
+; ROM A, over power on
+; ===========================================================================
+        org     I2_A5
+
+; ---------------------------------------------------------------------------
+; drv_entry — finish the switch from image 1
+; In:       D = this image's RAM slot.  On the stack as SAVE_REGS leaves it,
+;           but with the routine's address plus 3 for the return address,
+;           then the caller's.
+; Out:      to the routine, as the caller called it
+; ---------------------------------------------------------------------------
+drv_entry:
+        ld      e,d
+        ld      bc,ST_R2
+        call    poke_slot
+        ld      hl,SAVED_A-SAVED_F
+        add     hl,sp
+        ld      e,(hl)                  ; I at the start
+        ld      bc,ST_ENTRY_I
+        call    poke_slot
+        ld      a,(ST_SEQ)
+        or      a
+        call    z,hello                 ; the first request since One ROM started
+        call    rbuf_empty
+        ld      hl,SAVED_RET
+        add     hl,sp
+        ld      a,(hl)
+        sub     3
+        ld      (hl),a
+        jp      sw_keep_i
+
+; ---------------------------------------------------------------------------
+; drv_read_byte — Level II $0235, read a byte from the cassette
+; Out:      A = the byte
+; Clobbers: F
+; ---------------------------------------------------------------------------
+drv_read_byte:
+        push    hl
+        ld      a,i
+        ld      l,a
+        ld      a,(RCOUNT)
+        add     a,REFRESH_PAGE
+        cp      l
+        jr      z,rb_fill
+        ld      a,l
+        inc     a
+        ld      i,a
+        ld      h,RBUF_PAGE
+        ld      a,(hl)
+        pop     hl
+        ret
+rb_fill:
+        pop     hl
+        call    rb_fill_regs
+        jr      drv_read_byte
+rb_fill_regs:
+        SAVE_REGS
+        call    fill
+        jp      sw_keep_i
+
+        assert  $ <= $06CC
+
+
+; ===========================================================================
+; ROM A, over power on's copy of $4000-$4035
+; ===========================================================================
+        org     I2_A6
+
+; ---------------------------------------------------------------------------
+; drv_write_byte — Level II $0264, write a byte to the cassette
+; In:       A = the byte
+; Clobbers: nothing
+;
+; A byte with no leader before it starts a file.
+; ---------------------------------------------------------------------------
+drv_write_byte:
+        SAVE_REGS
+        ld      a,(ST_SAVING)
+        or      a
+        call    z,start_save
+        ld      a,i
+        add     a,low(WBUF)-REFRESH_PAGE
+        ld      c,a
+        ld      b,high(WBUF)
+        ld      hl,SAVED_A
+        add     hl,sp
+        ld      e,(hl)
+        ld      a,(ST_R2)
+        ld      d,a
+        call    poke_slot
+        ld      a,i
+        inc     a
+        ld      i,a
+        cp      REFRESH_PAGE+WR_MAX
+        call    z,flush
+        jp      sw_keep_i
+
+        assert  $ <= $0708
+
+; ===========================================================================
+; ROM A, over Level II's byte writer
+; ===========================================================================
+        org     I2_A3
+
+; ---------------------------------------------------------------------------
+; crc_byte — add a byte to a CRC-16/CCITT-FALSE
+; In:       A = the byte, HL = the CRC so far
+; Out:      HL = the CRC
+; Clobbers: AF, B
+; ---------------------------------------------------------------------------
+crc_byte:
+        xor     h
+        ld      h,a
+        ld      b,8
+crc_bit:
+        add     hl,hl
+        jr      nc,crc_next
+        ld      a,h
+        xor     high(CRC_POLY)
+        ld      h,a
+        ld      a,l
+        xor     low(CRC_POLY)
+        ld      l,a
+crc_next:
+        djnz    crc_bit
+        ret
+
+        assert  $ <= $0284
+
+        end

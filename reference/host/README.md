@@ -37,11 +37,16 @@ They were all developed and tested against [One ROM](https://onerom.org), but sh
   - [`68k/amiga-led-test/`](68k/amiga-led-test/README.md) — An Amiga LED tester
 - [`x86/`](x86/README.md) — x86 PCs
   - [`x86/romsel/`](x86/romsel/README.md) — A DOS program that picks which image a One ROM serves from an 8088 machine's BIOS socket, and resets into it
+- [`z80/`](z80/README.md) — Z80-based systems
+  - [`z80/rbcp/`](z80/rbcp/README.md) — Generic Z80 RBCP routines
+  - [`z80/trs80-vcr/`](z80/trs80-vcr/README.md) — TRS-80 Model I Virtual Cassette Recorder
+    - [`z80/trs80-vcr/cmd/`](z80/trs80-vcr/cmd/README.md) — CMD version
+    - [`z80/trs80-vcr/rom/`](z80/trs80-vcr/rom/README.md) — ROM version
 
 ## Host Word Size
 
 Hosts come in 8-bit, 16-bit and 32-bit word width.
 
-The 6502 and 8088 processor implementations are built to support 8-bit words.  Hence a byte offset in the device's slot is a byte offset in the CPU's address space.
+The 6502, 8088 and Z80 processor implementations are built to support 8-bit words.  Hence a byte offset in the device's slot is a byte offset in the CPU's address space.
 
 A 68K processor may use 16 or 32-bit words. The current 68k reference implementation is built expecting a single 16-bit ROM (as opposed to 2 8-bit ROMs). Therefore a command byte advances the CPU address by two and the command page is a page of the word address, not a byte address. In the other direction the specification assigns even back-channel offsets to D0–D7, which a big-endian 68K reads from the *higher* CPU address of a word — so the back-channel's bytes appear at the opposite CPU addresses to their region offsets.

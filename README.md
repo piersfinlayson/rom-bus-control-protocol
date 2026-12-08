@@ -53,6 +53,10 @@ As well as the core [specification](spec/rbcp.md), this repo also contains many 
   - [`68k/amiga-aux-io/`](reference/host/68k/amiga-aux-io/README.md) — An auxiliary I/O tester for an Amiga
   - [`68k/amiga-led-test/`](reference/host/68k/amiga-led-test/README.md) — An LED tester for an Amiga
   - [`x86/romsel/`](reference/host/x86/romsel/README.md) — A DOS program that picks which image a One ROM serves from an 8088 machine's BIOS socket, and resets into it
+  - [`z80/rbcp/`](reference/host/z80/rbcp/README.md) — Generic Z80 RBCP routines which can be used on any Z80 based system
+  - [`z80/trs80-vcr/`](reference/host/z80/trs80-vcr/README.md) — TRS-80 Model I Virtual Cassette Recorder
+    - [`z80/trs80-vcr/cmd/`](reference/host/z80/trs80-vcr/cmd/README.md) — CMD version
+    - [`z80/trs80-vcr/rom/`](reference/host/z80/trs80-vcr/rom/README.md) — ROM version
 - [`reference/device/`](reference/device/README.md) — Reference device implementations (i.e. emulated ROMs supporting RBCP)
 - [`RELEASE.md`](RELEASE.md) — How a release, and an application, is published
 

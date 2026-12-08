@@ -1,0 +1,320 @@
+; selfcheck.z — the harness's own check, not a test of CASDRV
+; Copyright (C) 2026 Piers Finlayson <piers@piers.rocks>
+;
+; Runs two RBCP sessions with DustyBoot's values and leaves what it read at
+; RESULT for selfcheck.lua.
+;
+; Session 1 runs in RAM slot 1, as CASDRV's do: SWITCH_SLOT 1, ENTER_CMD_RESP,
+; GET_PROTOCOL_VERSION, GET_PIPE_CAPABILITY, GET_PIPE_INFO for pipes 0 and 1, a
+; HELLO to cassette_server.py by PIPE_WRITE to pipe 0 and its reply by
+; PIPE_READ from pipe 1, three SLOT_POKEs into slot 0, then SWITCH_AND_EXIT 0.
+;
+; Session 2 runs in slot 0: ENTER_CMD_RESP, NOP, then EXIT_CMD_RESP_RESTORE
+; with the eight bytes it read there first.
+
+PAGE    equ     $0F             ; command page, which the knock uses too
+BCH     equ     $0E00
+TOKEN   equ     BCH+2
+PROGRESS equ    BCH+4
+RESPONSE equ    BCH+5
+DATA    equ     BCH+8
+COMPLETE equ    $BB
+STATUS_OK equ   $CC
+PATCH   equ     $0296           ; Level II's read leader+sync entry
+PROBE   equ     $1000           ; a ROM byte read while slot 1 is served
+
+RESULT  equ     $7000
+R_STEP  equ     RESULT+0        ; step running, $80 added on failure, $FF done
+R_PROBE equ     RESULT+1        ; 2: PROBE in slot 0, then in slot 1
+R_VER   equ     RESULT+3        ; 4: GET_PROTOCOL_VERSION
+R_PIPES equ     RESULT+7        ; 1: GET_PIPE_CAPABILITY count
+R_INFO  equ     RESULT+8        ; 8: GET_PIPE_INFO for pipe 0
+R_POLLS equ     RESULT+18       ; 2: PIPE_READs it took
+R_CALL  equ     RESULT+20       ; 1: A after CALL PATCH
+R_PEEK  equ     RESULT+21       ; 1: PATCH+1 read as data
+R_SAVED equ     RESULT+22       ; 8: slot 0 at BCH before session 2
+R_AFTER equ     RESULT+30       ; 8: slot 0 at BCH after session 2
+R_INFO1 equ     RESULT+38       ; 8: GET_PIPE_INFO for pipe 1
+R_HELLO equ     RESULT+46       ; 4: cassette_server.py's reply to HELLO
+
+        org     $6000
+
+start:  di
+        xor     a
+        ld      (R_STEP),a
+        ld      h,a
+        ld      l,a
+        ld      (R_POLLS),hl
+        ld      a,(PROBE)
+        ld      (R_PROBE),a
+
+; Session 1
+        call    reset
+        ld      a,1
+        ld      hl,f_switch1
+        ld      b,f_switch1_len
+        call    step_send
+        call    pause
+        ld      a,(PROBE)
+        ld      (R_PROBE+1),a
+
+        ld      a,2
+        ld      hl,f_enter
+        ld      b,f_enter_len
+        call    step
+        ld      a,3
+        ld      hl,f_version
+        ld      b,2
+        call    step
+        ld      hl,DATA
+        ld      de,R_VER
+        ld      bc,4
+        ldir
+        ld      a,4
+        ld      hl,f_pipe_cap
+        ld      b,2
+        call    step
+        ld      a,(DATA)
+        ld      (R_PIPES),a
+        ld      a,5
+        ld      hl,f_pipe_info
+        ld      b,3
+        call    step
+        ld      hl,DATA
+        ld      de,R_INFO
+        ld      bc,8
+        ldir
+        ld      a,5
+        ld      hl,f_pipe_info1
+        ld      b,3
+        call    step
+        ld      hl,DATA
+        ld      de,R_INFO1
+        ld      bc,8
+        ldir
+        ld      a,6
+        ld      hl,f_hello
+        ld      b,8
+        call    step
+        ld      a,6
+        ld      hl,f_hello+8
+        ld      b,8
+        call    step
+        call    read_reply
+        ld      a,8
+        ld      hl,f_poke
+        ld      b,f_poke_len
+        call    step
+        ld      a,8
+        ld      hl,f_poke+7
+        ld      b,f_poke_len
+        call    step
+        ld      a,8
+        ld      hl,f_poke+14
+        ld      b,f_poke_len
+        call    step
+        ld      hl,f_switch0
+        ld      b,3
+        call    send
+        call    pause
+
+; Session 2
+        ld      hl,BCH
+        ld      de,R_SAVED
+        ld      bc,8
+        ldir
+        ld      hl,R_SAVED
+        ld      de,f_restore+2
+        ld      bc,8
+        ldir
+        call    reset
+        ld      a,9
+        ld      hl,f_enter
+        ld      b,f_enter_len
+        call    step
+        ld      a,10
+        ld      hl,f_nop
+        ld      b,2
+        call    step
+        ld      hl,f_restore
+        ld      b,f_restore_len
+        call    send
+        call    pause
+        ld      hl,BCH
+        ld      de,R_AFTER
+        ld      bc,8
+        ldir
+
+        ei
+        call    PATCH
+        ld      (R_CALL),a
+        ld      a,(PATCH+1)
+        ld      (R_PEEK),a
+        ld      a,$FF
+        ld      (R_STEP),a
+done:   jr      done
+
+; Reads cassette_server.py's four-byte reply into R_HELLO, a PIPE_READ at a
+; time.
+read_reply:
+        ld      ix,R_HELLO
+        ld      a,4
+        ld      (want),a
+rr_next:
+        ld      a,(want)
+        ld      (f_read+2),a
+        ld      a,7
+        ld      hl,f_read
+        ld      b,4
+        call    step
+        ld      hl,(R_POLLS)
+        inc     hl
+        ld      (R_POLLS),hl
+        ld      a,(DATA+1)
+        bit     1,a             ; the full count came back
+        ld      a,(want)
+        jr      nz,rr_got
+        ld      a,(DATA)
+rr_got: or      a
+        jr      z,rr_none
+        ld      e,a
+        ld      b,a
+        ld      hl,DATA+8
+rr_copy:
+        ld      a,(hl)
+        ld      (ix+0),a
+        inc     hl
+        inc     ix
+        djnz    rr_copy
+        ld      a,(want)
+        sub     e
+        ld      (want),a
+        ret     z
+rr_none:
+        ld      a,(R_POLLS+1)
+        cp      $40             ; 16384 reads
+        jr      nc,fail
+        ld      bc,$0100
+        call    pause_bc
+        jr      rr_next
+
+; A = step number, HL = frame, B = its length.  Sends it and waits for the
+; response.  Goes to fail if the command fails or doesn't complete.
+step:   ld      (R_STEP),a
+        call    command
+        ret     nc
+fail:   ld      a,(R_STEP)
+        or      $80
+        ld      (R_STEP),a
+        jr      done
+
+step_send:
+        ld      (R_STEP),a
+        jp      send
+
+; HL = frame, B = its length.  Sends it and waits for the token to move,
+; progress to be complete and the response to be OK.  Carry set on failure.
+command:
+        ld      a,(TOKEN)
+        ld      c,a
+        call    send
+        ld      hl,0
+cw_token:
+        ld      a,(TOKEN)
+        cp      c
+        jr      nz,cw_moved
+        dec     hl
+        ld      a,h
+        or      l
+        jr      nz,cw_token
+        scf
+        ret
+cw_moved:
+        ld      hl,0
+cw_done:
+        ld      a,(PROGRESS)
+        cp      COMPLETE
+        jr      z,cw_resp
+        dec     hl
+        ld      a,h
+        or      l
+        jr      nz,cw_done
+        scf
+        ret
+cw_resp:
+        ld      a,(RESPONSE)
+        cp      STATUS_OK
+        scf
+        ret     nz
+        or      a
+        ret
+
+; HL = frame, B = its length.  One read of the command page per byte.
+send:   ld      d,PAGE
+send_byte:
+        ld      e,(hl)
+        ld      a,(de)
+        inc     hl
+        djnz    send_byte
+        ret
+
+; DustyBoot's reset: five RBCP_RESETs, one, then a knock and one, each
+; followed by a pause.
+reset:  ld      hl,f_resets
+        ld      b,10
+        call    send
+        call    pause
+        ld      hl,f_resets
+        ld      b,2
+        call    send
+        call    pause
+        ld      hl,f_knock_reset
+        ld      b,8
+        call    send
+pause:  ld      bc,$0800
+pause_bc:
+        dec     bc
+        ld      a,b
+        or      c
+        jr      nz,pause_bc
+        ret
+
+want:   db      0
+
+f_resets:
+        db      $AA,$AA,$AA,$AA,$AA,$AA,$AA,$AA,$AA,$AA
+f_knock_reset:
+        db      '!RBCP!',$AA,$AA
+f_switch1:
+        db      '!RBCP!',$02,$01,$01
+f_switch1_len equ $-f_switch1
+f_enter:
+        db      '!RBCP!',$00,$01,PAGE,$00,BCH&$FF,BCH>>8,$00,$00,$01,COMPLETE,STATUS_OK
+f_enter_len equ $-f_enter
+f_version:
+        db      $01,$06
+f_pipe_cap:
+        db      $04,$00
+f_pipe_info:
+        db      $04,$01,$00
+f_pipe_info1:
+        db      $04,$01,$01
+f_hello:                        ; FE 01 06 00 51 0A, a frame of 4 bytes and 2
+        db      $04,$02,$FE,$01,$06,$00,$00,$04
+        db      $04,$02,$51,$0A,$00,$00,$00,$02
+f_read:
+        db      $04,$03,$00,$01
+f_poke:
+        db      $02,$00,$3E,PATCH&$FF,PATCH>>8,$00,$00          ; LD A,$77
+f_poke_len equ $-f_poke
+        db      $02,$00,$77,(PATCH+1)&$FF,(PATCH+1)>>8,$00,$00
+        db      $02,$00,$C9,(PATCH+2)&$FF,(PATCH+2)>>8,$00,$00  ; RET
+f_switch0:
+        db      $00,$04,$00
+f_nop:
+        db      $00,$00
+f_restore:
+        db      $00,$06,0,0,0,0,0,0,0,0,$08
+f_restore_len equ $-f_restore
+
+        end     start

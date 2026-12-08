@@ -1,0 +1,14 @@
+{
+    "id": "trs80-vcr-rom",
+    "kind": "retro",
+    "name": "TRS-80 Model I Virtual Cassette Recorder (ROM)",
+    "description": "Use One ROM as a virtual cassette recorder (ROM version)",
+    "machine": "trs80-model1",
+    "zip": "trs80",
+    "build": "make",
+    "files": {
+        "image1.hex": {},
+        "image2.hex": {},
+        "make_images.py": {}
+    }
+}

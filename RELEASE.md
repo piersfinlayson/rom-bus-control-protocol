@@ -17,9 +17,10 @@ its own version, never at the tag.
    `spec/rbcp.md` other than the tag's.
 2. Raise the version of every application whose code changed since the last
    release, as in **An application release**.
-3. Tag and push. `release.yml` builds the ROM images and `romsel.exe` and
-   attaches one zip per platform to a GitHub release, with the specification.
-   The release fails if a binary listed in an `app.json` wasn't built.
+3. Tag and push. `release.yml` builds every application whose `app.json` has
+   a `zip` and attaches one zip per platform to a GitHub release, with the
+   specification. The release fails if a binary listed in an `app.json`
+   wasn't built.
 
    ```
    git tag v0.1.2
@@ -43,6 +44,7 @@ at an RBCP release.
    - The 6502 images: cc65.
    - The Amiga image: `vasmm68k_mot`, and Python 3 for the bootloader's 32-bit
      images. `make images` writes the files to be published.
+   - The TRS-80 program: zmac and Python 3.
    - ROMSEL: Open Watcom. Use a DOS or Linux machine, or the artefact from the
      `build.yml` run.
 
@@ -70,10 +72,12 @@ at an RBCP release.
 ## app.json
 
 Every application that is published or released has an `app.json` in its
-directory. The directory's name is the application's id.
+directory. The application's id is its `id` field, or the directory's name
+without one.
 
 | Field | Contents |
 | --- | --- |
+| `id` | Application id. The default is the directory's name |
 | `kind` | `rom` for a ROM image or `retro` for a program run from disk |
 | `name` | Application name |
 | `description` | Short description |

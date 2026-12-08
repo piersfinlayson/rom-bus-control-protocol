@@ -1,0 +1,263 @@
+; image1.z — the patches that make image 1, the image DustyBoot boots
+; Copyright (C) 2026 Piers Finlayson <piers@piers.rocks>
+;
+; Level II BASIC's cassette routines call the switch to image 2, which loads
+; image 2 into the other RAM slot if it isn't there already, then switches to
+; it.  Image 2's copy of the routine called then runs.  EDIT, LIST, LLIST and
+; DELETE are in this image, so they are missing only during a cassette
+; operation.
+;
+; Image 2 must be in the flash slot after image 1's.  The switch to image 2
+; finds image 1's flash and RAM slots with GET_SERVED_SLOT_INFO and puts image
+; 2 in RAM slot 1 or 0, whichever image 1 isn't in.  The flash slot is known
+; only until the first switch, which is why image 2 stays loaded.
+;
+; tools/make_images.py writes these bytes over Level II's.  The switch to
+; image 2 is over Level II code that only runs in image 2.
+
+        include rbcp_config.z
+        include rbcp_defs.z
+        include image_defs.z
+
+        include shared.z
+
+; Image 2's entry point after a switch, where switch returns.
+        include build/image2_syms.z
+
+; ---------------------------------------------------------------------------
+; Level II's cassette routines.  $0284 and $0293 parse #-1 and then go on
+; into $0287 and $0296.  The switch to image 2 goes to the same address there.
+; ---------------------------------------------------------------------------
+        org     L2_READ_BYTE
+        call    loader
+        org     L2_WRITE_BYTE
+        call    loader
+        org     L2_WRITE_LEADER
+        call    loader
+        org     L2_READ_LEADER
+        call    loader
+
+        org     ST_ID
+        defw    0                       ; from tools/make_images.py
+
+        org     LBCH
+        defs    LBCH_SIZE,0
+
+; ---------------------------------------------------------------------------
+; loader — run the cassette routine that called, in image 2
+; In:       on the stack, the routine's address plus 3, then the caller's
+;           return address
+; Out:      to the same routine in image 2, with every register as the caller
+;           left it
+;
+; Retries until it succeeds.  If image 2 can't be loaded it retries until
+; RESET.
+;
+; One ROM's plugin decodes commands from a ring of the last 64 reads of ROM A
+; and ROM B, and takes several microseconds to decode each read of ROM A.  So
+; after the knock this code is in ROM B, apart from the three instructions
+; after l_send, and it reads ROM A only for the commands and the back channel.
+; ---------------------------------------------------------------------------
+        org     I1_A1
+loader:
+        push    af
+        push    bc
+        push    de
+        push    hl
+        ld      a,i                     ; P/V = IFF2
+        push    af
+        di
+        ld      a,REFRESH_PAGE
+        ld      i,a
+        ld      bc,drv_entry
+        push    bc                      ; where switch returns, in image 2
+        ld      bc,KNOCK_PAUSE
+loader_pause:
+        dec     bc
+        ld      a,b
+        or      c
+        jr      nz,loader_pause
+        ld      a,(LBCH+2)
+        ld      c,a
+        ld      hl,l_enter
+        ld      b,L_ENTER_LEN
+        call    l_send
+        call    l_wait
+        call    loader_info
+        jp      loader_entered
+
+; loader_fail  — drop l_wait's return address, then loader_reset
+; loader_reset — RBCP_RESET, pause and try again
+loader_fail:
+        pop     af
+loader_reset:
+        call    l_reset
+        ld      bc,RESET_PAUSE
+        jr      loader_pause
+        assert  $ <= $031D
+
+; ---------------------------------------------------------------------------
+; loader_entered — find image 2's slots, load it if it isn't loaded, and
+;                  switch
+; In:       in a session, with the response to GET_SERVED_SLOT_INFO.  On
+;           the stack, drv_entry's address.
+; Out:      to switch, or loader_fail or loader_reset on failure
+;
+; Image 2's RAM slot is the one image 1 isn't in, and its flash slot the one
+; after image 1's.  SLOT_PEEK of ST_ID finds whether image 2 is in its RAM
+; slot.
+; ---------------------------------------------------------------------------
+        org     I1_B1
+loader_entered:
+        ld      hl,(LBCH+8)             ; L = image 1's flash slot, H = RAM slot
+        ld      a,h
+        xor     1
+        ld      h,a                     ; image 2's RAM slot
+        inc     l                       ; image 2's flash slot, 0 where unknown
+        call    l_inline
+        defb    6,RBCP_GRP_READ,RBCP_READ_SLOT_PEEK,2,low(ST_ID),high(ST_ID),0
+        ld      e,h
+        ld      a,(de)
+        call    l_wait
+        push    hl
+        ld      hl,(LBCH+8)
+        ld      de,(ST_ID)              ; not BC, as C is the token
+        sbc     hl,de                   ; carry is clear after l_wait
+        pop     hl
+        jr      loader_peeked
+        assert  $ <= $2C1D
+
+; ---------------------------------------------------------------------------
+; l_send  — send bytes as reads of the command page
+; In:       HL = first byte, B = count
+; Out:      HL = the byte after the last, D = the command page
+; Clobbers: AF, B, E
+;
+; l_reset — send RBCP_RESET, which resets the device in either mode after any
+;           part of a command
+; Clobbers: AF, B
+;
+; Here in ROM B because outside command-response mode every read of ROM A is
+; part of the command, instruction fetches included.  The bytes are in ROM B
+; for the same reason.
+; ---------------------------------------------------------------------------
+        org     I1_B2
+l_send:
+        ld      d,high(CONFIG_RBCP_CMD_PAGE_ABS)
+ls_loop:
+        ld      e,(hl)
+        ld      a,(de)
+        inc     hl
+        djnz    ls_loop
+        ret
+
+l_reset:
+        ld      b,10
+lr_loop:
+        ld      a,(CONFIG_RBCP_CMD_PAGE_ABS+RBCP_RESET_MARKER)
+        djnz    lr_loop
+        ret
+
+; Knock, then ENTER_CMD_RESP with image 1's back channel
+l_enter:
+        defb    RBCP_KNOCK_0,RBCP_KNOCK_1,RBCP_KNOCK_2
+        defb    RBCP_KNOCK_3,RBCP_KNOCK_4,RBCP_KNOCK_5
+        defb    RBCP_GRP_CTRL,RBCP_CTRL_ENTER_CMD_RESP
+        defb    high(CONFIG_RBCP_CMD_PAGE_ABS),0
+        defb    low(LBCH),high(LBCH),0
+        defb    low(LBCH_SIZE),high(LBCH_SIZE)
+        defb    RBCP_COMPLETE,RBCP_STATUS_OK
+L_ENTER_LEN equ $-l_enter
+
+; ---------------------------------------------------------------------------
+; l_wait — wait for the response to the command just sent
+; In:       C = the token's low byte before the command
+; Out:      carry clear where the device reported success.  Where it reported
+;           failure or didn't finish within LW_POLLS*256 polls, about 0.45s,
+;           to loader_fail.
+; Clobbers: AF, B, E
+; ---------------------------------------------------------------------------
+l_wait:
+        ld      e,LW_POLLS
+lw_loop:
+        ld      a,(LBCH+2)
+        cp      c
+        jr      z,lw_next
+        ld      a,(LBCH+4)
+        cp      RBCP_COMPLETE
+        jr      nz,lw_next
+        ld      a,(LBCH+5)
+        cp      RBCP_STATUS_OK
+        ret     z
+        jr      lw_fail
+lw_next:
+        djnz    lw_loop
+        dec     e
+        jr      nz,lw_loop
+lw_fail:
+        jp      loader_fail
+        assert  $ <= $2C83
+
+; ---------------------------------------------------------------------------
+; loader_switch — switch to image 2
+; In:       H = image 2's RAM slot, with image 2 loaded there.  On the stack,
+;           drv_entry's address.
+; Out:      to drv_entry in image 2, through switch
+;
+; loader_peeked — loader_switch where image 2 is loaded, otherwise loader_load
+; In:       Z set where image 2 is loaded, and H and L as loader_load takes them
+;
+; loader_load   — load image 2 and switch to it
+; In:       H = image 2's RAM slot, L = its flash slot or 0
+; Out:      to loader_switch, or loader_reset on failure
+; ---------------------------------------------------------------------------
+        org     I1_B3
+loader_switch:
+        ld      d,h
+        ld      e,MARK_IMAGE2
+        jp      switch
+loader_peeked:
+        jr      z,loader_switch
+loader_load:
+        ld      a,l
+        or      a
+        jp      z,loader_reset
+        call    l_inline
+        defb    2,RBCP_GRP_MODIFY,RBCP_MODIFY_LOAD_SLOT
+        ld      e,h
+        ld      a,(de)
+        ld      e,l
+        ld      a,(de)
+        call    l_wait
+        jr      loader_switch
+        assert  $ <= $2CAA
+
+; ---------------------------------------------------------------------------
+; l_inline — send the command in the bytes that follow the call
+; In:       C = the token's low byte before the last command, which l_wait
+;           found complete.  After the call, a count then that many bytes, in
+;           ROM B.
+; Out:      C = the token's low byte before this command, for l_wait,
+;           D = the command page.  Returns after the bytes.
+; Clobbers: AF, B, E
+;
+; loader_info  — GET_SERVED_SLOT_INFO
+; Out:      the response at LBCH+8, or to loader_reset on failure
+; Clobbers: AF, B, C, D, E
+; ---------------------------------------------------------------------------
+        org     I1_B4
+l_inline:
+        inc     c
+        ex      (sp),hl
+        ld      b,(hl)
+        inc     hl
+        call    l_send
+        ex      (sp),hl
+        ret
+loader_info:
+        call    l_inline
+        defb    2,RBCP_GRP_READ,READ_GET_SERVED_SLOT_INFO
+        jp      l_wait
+        assert  $ <= $21C0
+
+        end

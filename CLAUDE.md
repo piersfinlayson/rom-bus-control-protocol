@@ -20,12 +20,9 @@ images, device responses and anything else a test stands on.
 
 ## What a document says
 
-Documents state what is true today. Never write a promise about future work
+Documents state what is true today. Do not write a promise about future work
 into a README, a changelog, a specification, a commit message or a comment —
 not "comes later", not "to be added", however hedged. Say it in chat instead.
-
-An application that has not run on real hardware says so at the top of its own
-README, and nowhere else.
 
 ## Adding an application
 
@@ -83,6 +80,9 @@ Adding one under `reference/host/` means all of:
 - 68K: `vasmm68k_mot`, built from the tarball at
   http://sun.hasenbraten.de/vasm/ with `make CPU=m68k SYNTAX=mot`. The Amiga
   bootloader's 32-bit build also requires Python 3.
+- Z80: zmac, built from http://48k.ca/zmac.zip with `make` in its `src`
+  directory. It requires bison, and on macOS `make YACC="bison -y"`. The
+  TRS-80 driver's relocation table requires Python 3.
 - Apple II testing: MAME, plus the machine's ROM files, which are not in the
   repository and must be supplied as a path.
 - C64 and VIC-20 testing: MAME, plus the machines' ROM files, which are not in

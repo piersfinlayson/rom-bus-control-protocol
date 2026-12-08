@@ -1,0 +1,96 @@
+; screen.z — the installer's screen and keyboard
+; Copyright (C) 2026 Piers Finlayson <piers@piers.rocks>
+;
+; BASIC isn't initialised while the installer runs, so these write the
+; screen and read the keyboard directly.
+
+; ---------------------------------------------------------------------------
+; cls — fill the screen with spaces
+; Clobbers: BC, DE, HL
+; ---------------------------------------------------------------------------
+cls:
+        ld      hl,SCREEN
+        ld      de,SCREEN+1
+        ld      bc,SCREEN_SIZE-1
+        ld      (hl),' '
+        ldir
+        ret
+
+; ---------------------------------------------------------------------------
+; print_line — clear a line of the screen and write a string at its start
+; In:       HL = the string, ending with 0, DE = the start of the line
+; Out:      DE = the screen address after the string
+; Clobbers: AF, BC, HL
+; ---------------------------------------------------------------------------
+print_line:
+        push    hl
+        push    de
+        ld      h,d
+        ld      l,e
+        inc     de
+        ld      (hl),' '
+        ld      bc,SCREEN_WIDTH-1
+        ldir
+        pop     de
+        pop     hl
+        ; fall through
+
+; ---------------------------------------------------------------------------
+; print — write a string to the screen
+; In:       HL = the string, ending with 0, DE = where it goes on the screen
+; Out:      DE = the screen address after it
+; Clobbers: AF, HL
+; ---------------------------------------------------------------------------
+print:
+        ld      a,(hl)
+        or      a
+        ret     z
+        ld      (de),a
+        inc     hl
+        inc     de
+        jr      print
+
+; ---------------------------------------------------------------------------
+; print_hex4 — write HL as four hex digits
+; print_hex2 — write A as two hex digits
+; In:       DE = where they go on the screen
+; Out:      DE = the screen address after them
+; Clobbers: AF
+; ---------------------------------------------------------------------------
+print_hex4:
+        ld      a,h
+        call    print_hex2
+        ld      a,l
+print_hex2:
+        push    af
+        rrca
+        rrca
+        rrca
+        rrca
+        call    print_hex1
+        pop     af
+print_hex1:
+        and     $0F
+        add     a,$90
+        daa
+        adc     a,$40
+        daa
+        ld      (de),a
+        inc     de
+        ret
+
+; ---------------------------------------------------------------------------
+; wait_key — wait for a key to be pressed and released
+; Clobbers: AF
+; ---------------------------------------------------------------------------
+wait_key:
+        call    wk_release
+wk_press:
+        ld      a,(KEYBOARD_ALL)
+        or      a
+        jr      z,wk_press
+wk_release:
+        ld      a,(KEYBOARD_ALL)
+        or      a
+        jr      nz,wk_release
+        ret

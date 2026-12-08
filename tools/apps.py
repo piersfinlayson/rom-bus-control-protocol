@@ -3,7 +3,8 @@
 
     apps.py check
 
-An application's id is the name of the directory its app.json is in.
+An application's id is its app.json's id field, or the name of the directory
+its app.json is in.
 
 - check fails if:
   - an app.json is malformed
@@ -24,7 +25,7 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
 MANIFEST = "app.json"
 REQUIRED = ("kind", "name", "description", "machine", "files")
-OPTIONAL = ("os", "source", "zip", "build")
+OPTIONAL = ("id", "os", "source", "zip", "build")
 FILE_FIELDS = ("variant",)
 
 WORKFLOW = ".github/workflows/build.yml"
@@ -49,6 +50,8 @@ def read(path):
     unknown = [k for k in app if k not in REQUIRED + OPTIONAL]
     if unknown:
         die("%s: unknown field %s" % (where, ", ".join(unknown)))
+    if "id" in app and not (isinstance(app["id"], str) and app["id"]):
+        die("%s: id must be a non-empty string" % where)
     if ("zip" in app) != ("build" in app):
         die("%s: zip requires build and build requires zip" % where)
     if not isinstance(app["files"], dict) or not app["files"]:
@@ -68,11 +71,11 @@ def load():
         dirs[:] = [x for x in dirs if x != "build" and not x.startswith(".")]
         if MANIFEST not in files:
             continue
-        app_id = os.path.basename(d)
         rel = os.path.relpath(d, ROOT)
-        if app_id in found:
-            die("%s and %s have the same name" % (found[app_id]["dir"], rel))
         app = read(os.path.join(d, MANIFEST))
+        app_id = app.get("id", os.path.basename(d))
+        if app_id in found:
+            die("%s and %s have the same id" % (found[app_id]["dir"], rel))
         app["dir"] = rel
         found[app_id] = app
     return dict(sorted(found.items()))
@@ -86,12 +89,13 @@ def check():
     jobs = re.split(r"^  [\w-]+:$", "\n".join(lines).split("\njobs:\n", 1)[1],
                     flags=re.M)
 
-    # An application counts as built if its id appears in a job and as tested
-    # if that job also runs test/run.sh.
+    # An application counts as built if its id or its directory appears in a
+    # job and as tested if that job also runs test/run.sh.
     built, tested = set(), set()
     for job in jobs:
-        for app_id in apps:
-            if re.search(r"(?<![\w-])%s(?![\w-])" % re.escape(app_id), job):
+        for app_id, app in apps.items():
+            if any(re.search(r"(?<![\w-])%s(?![\w-])" % re.escape(s), job)
+                   for s in (app_id, app["dir"])):
                 built.add(app_id)
                 if "test/run.sh" in job:
                     tested.add(app_id)

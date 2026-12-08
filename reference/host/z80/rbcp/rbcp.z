@@ -1,0 +1,518 @@
+; rbcp.z — RBCP routines for a Z80 host
+; Copyright (C) 2026 Piers Finlayson <piers@piers.rocks>
+;
+; Include rbcp_config.z and then rbcp_defs.z before this file.  Include
+; rbcp_vars.z in RAM.
+;
+; A routine that can fail returns carry clear on success, or carry set with an
+; RBCP_ERR_* code in A.  No routine uses IX, IY or the alternate registers.
+;
+; The routines must run from RAM with interrupts off from the reset or knock
+; to the end of the session.  Outside command-response mode every ROM read is
+; part of a command, so an instruction fetch from the ROM corrupts it.
+;
+; A refresh cycle puts I on A8-A15.  Where the ROM's chip select doesn't
+; exclude refresh cycles they are ROM reads, so I must point outside the ROM
+; during a session.
+;
+; References to the library's own code and variables are relative jumps or
+; 16-bit absolute addresses, so it can be relocated with a relocation table.
+
+; ---------------------------------------------------------------------------
+; rbcp_knock — send the knock
+; Clobbers: AF, B, DE, HL
+; ---------------------------------------------------------------------------
+rbcp_knock:
+        ld      de,rbcp_enter_bytes
+        ld      b,RBCP_KNOCK_LEN
+        ; fall through
+
+; ---------------------------------------------------------------------------
+; rbcp_send_bytes — send bytes as reads of the command page
+; In:       DE = first byte, B = count (1-255)
+; Out:      DE = the byte after the last
+; Clobbers: AF, B, HL
+; ---------------------------------------------------------------------------
+rbcp_send_bytes:
+        ld      h,high(CONFIG_RBCP_CMD_PAGE_ABS)
+rbcp_sb_loop:
+        ld      a,(de)
+        ld      l,a
+        ld      a,(hl)                  ; this read sends the byte
+        inc     de
+        djnz    rbcp_sb_loop
+        ret
+
+; ---------------------------------------------------------------------------
+; rbcp_send_cmd — send RBCP_GROUP, RBCP_CMD and the arguments
+; In:       B = argument count (0-9), arguments from RBCP_ARG0
+; Clobbers: AF, B, DE, HL
+; ---------------------------------------------------------------------------
+rbcp_send_cmd:
+        inc     b
+        inc     b
+        ld      de,RBCP_GROUP
+        jr      rbcp_send_bytes
+
+; ---------------------------------------------------------------------------
+; rbcp_save_token — save the token's low byte to RBCP_SAVED_TOK
+; Clobbers: A
+;
+; The device writes the token a byte at a time, so only the low byte is
+; compared.
+; ---------------------------------------------------------------------------
+rbcp_save_token:
+        ld      a,(RBCP_TOKEN_LSB_ADDR)
+        ld      (RBCP_SAVED_TOK),a
+        ret
+
+; ---------------------------------------------------------------------------
+; rbcp_poll_token — wait for the token's low byte to change
+; Out:      carry clear, or carry set and A = RBCP_ERR_TOKEN on timeout
+; Clobbers: AF, C, DE
+; ---------------------------------------------------------------------------
+rbcp_poll_token:
+        ld      a,(RBCP_SAVED_TOK)
+        ld      c,a
+    if CONFIG_RBCP_POLL_TIMEOUT
+        ld      de,CONFIG_RBCP_POLL_TIMEOUT
+    endif
+rbcp_pt_loop:
+        ld      a,(RBCP_TOKEN_LSB_ADDR)
+        xor     c                       ; clears carry
+        ret     nz
+    if CONFIG_RBCP_POLL_TIMEOUT
+        dec     de
+        ld      a,d
+        or      e
+        jr      nz,rbcp_pt_loop
+        ld      a,RBCP_ERR_TOKEN
+        scf
+        ret
+    else
+        jr      rbcp_pt_loop
+    endif
+
+; ---------------------------------------------------------------------------
+; rbcp_poll_progress — wait for the progress byte to be complete
+; Out:      carry clear, or carry set and A = RBCP_ERR_PROGRESS on timeout
+; Clobbers: AF, DE, HL
+; ---------------------------------------------------------------------------
+rbcp_poll_progress:
+    if CONFIG_RBCP_POLL_TIMEOUT
+        ld      de,CONFIG_RBCP_POLL_TIMEOUT
+    endif
+        ld      hl,rbcp_enter_complete
+rbcp_pp_loop:
+        ld      a,(RBCP_PROGRESS_ADDR)
+        cp      (hl)
+        ret     z
+    if CONFIG_RBCP_POLL_TIMEOUT
+        dec     de
+        ld      a,d
+        or      e
+        jr      nz,rbcp_pp_loop
+        ld      a,RBCP_ERR_PROGRESS
+        scf
+        ret
+    else
+        jr      rbcp_pp_loop
+    endif
+
+; ---------------------------------------------------------------------------
+; rbcp_pause — wait CONFIG_RBCP_CMD_PAUSE turns of 26 T-states
+; Clobbers: AF, BC
+;
+; For a command without a response, which can't be polled.
+; ---------------------------------------------------------------------------
+rbcp_pause:
+        ld      bc,CONFIG_RBCP_CMD_PAUSE
+rbcp_pause_loop:
+        dec     bc
+        ld      a,b
+        or      c
+        jr      nz,rbcp_pause_loop
+        ret
+
+; ---------------------------------------------------------------------------
+; rbcp_reset — reset the device, as the specification describes
+; Clobbers: AF, BC, DE, HL
+;
+; Five RBCP_RESETs end a part-sent command, and the pause lets it finish.  A
+; sixth resets an idle device.  A knock and a seventh reset a device in
+; command mode.
+; ---------------------------------------------------------------------------
+rbcp_reset:
+        ld      b,5*2
+        call    rbcp_send_aa
+        call    rbcp_pause
+        call    rbcp_cmd_reset_noknock
+        call    rbcp_pause
+        call    rbcp_cmd_reset
+        jr      rbcp_pause
+
+; ---------------------------------------------------------------------------
+; rbcp_cmd_reset         — knock, then RBCP_RESET
+; rbcp_cmd_reset_noknock — RBCP_RESET without a knock
+; Clobbers: AF, B, DE, HL
+;
+; Sent to the command page, because in command-response mode the device reads
+; commands only from there.
+; ---------------------------------------------------------------------------
+rbcp_cmd_reset:
+        call    rbcp_knock
+rbcp_cmd_reset_noknock:
+        ld      b,2
+rbcp_send_aa:
+        ld      hl,CONFIG_RBCP_CMD_PAGE_ABS+RBCP_GRP_RESET
+rbcp_sa_loop:
+        ld      a,(hl)                  ; group and command are both $AA
+        djnz    rbcp_sa_loop
+        ret
+
+; ---------------------------------------------------------------------------
+; rbcp_cmd_enter_cmd_resp — knock, then ENTER_CMD_RESP
+; Out:      as rbcp_issue_cmd
+; Clobbers: AF, BC, DE, HL
+;
+; Complete and status-OK are the config's values, or those rbcp_choose_values
+; set.  Neither may already be in the image at its location, or a poll passes
+; before the device has written it.
+; ---------------------------------------------------------------------------
+rbcp_cmd_enter_cmd_resp:
+        ld      de,rbcp_enter_bytes
+        ld      b,RBCP_KNOCK_LEN+11
+        jr      rbcp_issue_bytes
+
+; The knock, then ENTER_CMD_RESP and its arguments.  rbcp_knock sends the
+; knock from here.
+rbcp_enter_bytes:
+        defb    RBCP_KNOCK_0,RBCP_KNOCK_1,RBCP_KNOCK_2
+        defb    RBCP_KNOCK_3,RBCP_KNOCK_4,RBCP_KNOCK_5
+        defb    RBCP_GRP_CTRL,RBCP_CTRL_ENTER_CMD_RESP
+        defb    low(RBCP_CMD_PAGE_REL),high(RBCP_CMD_PAGE_REL)
+        defb    low(RBCP_BCH_START),high(RBCP_BCH_START),(RBCP_BCH_START >> 16) & $FF
+        defb    low(CONFIG_RBCP_BCH_SIZE),high(CONFIG_RBCP_BCH_SIZE)
+rbcp_enter_complete:
+        defb    RBCP_COMPLETE
+rbcp_enter_ok:
+        defb    RBCP_STATUS_OK
+
+    if CONFIG_RBCP_CHOOSE_VALUES
+; ---------------------------------------------------------------------------
+; rbcp_choose_values — set complete and status-OK for the next ENTER_CMD_RESP
+; Clobbers: AF, HL
+;
+; Each is the config's value, or its inverse where the image already contains
+; the config's value at that location.  That happens after a session that
+; didn't restore the header.  Call it outside command-response mode with the
+; session's slot active.
+; ---------------------------------------------------------------------------
+rbcp_choose_values:
+        ld      hl,RBCP_PROGRESS_ADDR
+        ld      a,RBCP_COMPLETE
+        cp      (hl)
+        jr      nz,rbcp_cv_complete
+        cpl
+rbcp_cv_complete:
+        ld      (rbcp_enter_complete),a
+        inc     hl
+        ld      a,RBCP_STATUS_OK
+        cp      (hl)
+        jr      nz,rbcp_cv_ok
+        cpl
+rbcp_cv_ok:
+        ld      (rbcp_enter_ok),a
+        ret
+    endif
+
+    if CONFIG_RBCP_RESTORE
+; ---------------------------------------------------------------------------
+; rbcp_cmd_exit_cmd_resp_restore — EXIT_CMD_RESP_RESTORE
+; In:       HL = the bytes, B = count (1-8)
+; Clobbers: AF, BC, DE, HL
+;
+; Writes the bytes over the start of the back channel and ends the session.
+; Restore anything else the session overwrote with SLOT_POKE first.  The
+; command doesn't have a response, so the pause is the only wait before the
+; next knock.  Eight bytes are read from HL whatever the count, because the
+; command always has nine arguments.
+; ---------------------------------------------------------------------------
+rbcp_cmd_exit_cmd_resp_restore:
+        ld      a,b
+        ld      (RBCP_ARG8),a
+        ld      de,RBCP_ARG0
+        ld      bc,RBCP_RESTORE_MAX
+        ldir
+        ld      hl,RBCP_GRP_CTRL | (RBCP_CTRL_EXIT_CMD_RESP_RESTORE << 8)
+        ld      (RBCP_GROUP),hl
+        ld      b,9
+        call    rbcp_send_cmd
+        jr      rbcp_pause
+    endif
+
+; ---------------------------------------------------------------------------
+; rbcp_cmd_switch_slot — knock, then SWITCH_SLOT in command mode
+; In:       A = RAM slot
+; Out:      carry clear, or carry set and A = RBCP_ERR_ARG for slot $AA
+; Clobbers: AF, BC, DE, HL
+;
+; Command mode doesn't have responses, so the pause is the only wait before
+; the next knock.
+; ---------------------------------------------------------------------------
+rbcp_cmd_switch_slot:
+        cp      RBCP_RESET_MARKER
+        jr      z,rbcp_refuse
+        ld      (RBCP_ARG0),a
+        call    rbcp_knock
+        ld      hl,RBCP_GRP_MODIFY | (RBCP_MODIFY_SWITCH_SLOT << 8)
+        jr      rbcp_send_slot
+
+; ---------------------------------------------------------------------------
+; rbcp_cmd_switch_and_exit — SWITCH_AND_EXIT
+; In:       A = RAM slot
+; Out:      carry clear, or carry set and A = RBCP_ERR_ARG for slot $AA
+; Clobbers: AF, BC, DE, HL
+;
+; Ends the session.  The command doesn't have a response, so the pause is the
+; only wait before the next knock.
+; ---------------------------------------------------------------------------
+rbcp_cmd_switch_and_exit:
+        cp      RBCP_RESET_MARKER
+        jr      z,rbcp_refuse
+        ld      (RBCP_ARG0),a
+        ld      hl,RBCP_GRP_CTRL | (RBCP_CTRL_SWITCH_AND_EXIT << 8)
+rbcp_send_slot:
+        ld      (RBCP_GROUP),hl
+        ld      b,1
+        call    rbcp_send_cmd
+        jr      rbcp_pause
+
+; Fails with RBCP_ERR_ARG.  $AA as a final argument would start RBCP_RESET.
+rbcp_refuse:
+        ld      a,RBCP_ERR_ARG
+        scf
+        ret
+
+; ---------------------------------------------------------------------------
+; rbcp_issue_cmd — send a command and wait for its response
+; rbcp_issue_gc  — rbcp_issue_cmd with the group and command in HL
+; In:       B = argument count (0-9), arguments from RBCP_ARG0
+;           L = group, H = command, for rbcp_issue_gc
+; Out:      carry clear, or carry set and A = RBCP_ERR_TOKEN, _PROGRESS or
+;           _RESPONSE
+; Clobbers: AF, BC, DE, HL
+;
+; Where the token doesn't change, the command is sent again up to
+; CONFIG_RBCP_TIMEOUT_RETRIES times.
+; ---------------------------------------------------------------------------
+rbcp_issue_gc:
+        ld      (RBCP_GROUP),hl
+rbcp_issue_cmd:
+        inc     b
+        inc     b
+        ld      de,RBCP_GROUP
+        ; fall through
+
+; rbcp_issue_bytes — rbcp_issue_cmd for bytes already in memory
+; In:       DE = first byte, B = count, including any knock
+; Out and clobbers as rbcp_issue_cmd
+rbcp_issue_bytes:
+        ld      c,CONFIG_RBCP_TIMEOUT_RETRIES+1
+rbcp_ib_try:
+        call    rbcp_save_token
+        push    bc
+        push    de
+        call    rbcp_send_bytes
+        call    rbcp_poll_token
+        pop     de
+        pop     bc
+        jr      nc,rbcp_ib_received
+        dec     c
+        jr      nz,rbcp_ib_try
+        ret                             ; carry and A from rbcp_poll_token
+rbcp_ib_received:
+        call    rbcp_poll_progress
+        ret     c
+        ; fall through
+
+; ---------------------------------------------------------------------------
+; rbcp_check_response — check the response byte is status-OK
+; Out:      carry clear, or carry set and A = RBCP_ERR_RESPONSE
+; Clobbers: AF, HL
+; ---------------------------------------------------------------------------
+rbcp_check_response:
+        ld      hl,rbcp_enter_ok
+        ld      a,(RBCP_RESPONSE_ADDR)
+        cp      (hl)
+        ret     z
+        ld      a,RBCP_ERR_RESPONSE
+        scf
+        ret
+
+    if CONFIG_RBCP_DISCOVERY
+; ---------------------------------------------------------------------------
+; rbcp_cmd_get_proto_version — GET_PROTOCOL_VERSION
+; Out:      as rbcp_issue_cmd.  The version is at RBCP_DATA_ADDR, at the
+;           RBCP_PROTO_* offsets.
+; Clobbers: AF, BC, DE, HL
+; ---------------------------------------------------------------------------
+rbcp_cmd_get_proto_version:
+        ld      hl,RBCP_GRP_READ | (RBCP_READ_GET_PROTOCOL_VERSION << 8)
+        ld      b,0
+        jr      rbcp_issue_gc
+
+; ---------------------------------------------------------------------------
+; rbcp_check_protocol_version — check the device's protocol version
+; Out:      carry clear, or carry set and A = an rbcp_issue_cmd error or
+;           RBCP_ERR_VERSION
+; Clobbers: AF, BC, DE, HL
+;
+; The major version must match.  For major 0 the minor must match and the
+; patch must be at least RBCP_SUPPORTED_PATCH.  Above major 0 the minor must
+; be greater, or equal with the patch at least RBCP_SUPPORTED_PATCH.
+; ---------------------------------------------------------------------------
+rbcp_check_protocol_version:
+        call    rbcp_cmd_get_proto_version
+        ret     c
+        ld      hl,RBCP_DATA_ADDR+RBCP_PROTO_MAJOR
+        ld      a,(hl)
+        cp      RBCP_SUPPORTED_MAJOR
+        jr      nz,rbcp_cpv_bad
+        inc     hl
+        ld      a,(hl)
+        cp      RBCP_SUPPORTED_MINOR
+    if RBCP_SUPPORTED_MAJOR == 0
+        jr      nz,rbcp_cpv_bad
+    else
+        jr      c,rbcp_cpv_bad
+        ret     nz
+    endif
+        inc     hl
+        ld      a,(hl)
+        cp      RBCP_SUPPORTED_PATCH
+        ret     nc
+rbcp_cpv_bad:
+        ld      a,RBCP_ERR_VERSION
+        scf
+        ret
+
+; ---------------------------------------------------------------------------
+; rbcp_cmd_get_pipe_cap — GET_PIPE_CAPABILITY
+; Out:      as rbcp_issue_cmd.  The pipe count is at RBCP_DATA_ADDR.
+; Clobbers: AF, BC, DE, HL
+;
+; Fails on a device without pipes.  The command doesn't have arguments, so
+; that device doesn't misread the commands after it.
+; ---------------------------------------------------------------------------
+rbcp_cmd_get_pipe_cap:
+        ld      hl,RBCP_GRP_PIPES | (RBCP_PIPES_GET_PIPE_CAPABILITY << 8)
+        ld      b,0
+        jr      rbcp_issue_gc
+
+; ---------------------------------------------------------------------------
+; rbcp_cmd_get_pipe_info — GET_PIPE_INFO
+; In:       A = pipe
+; Out:      as rbcp_issue_cmd, or carry set and A = RBCP_ERR_ARG for pipe $AA.
+;           The reply is at RBCP_DATA_ADDR, at the RBCP_PIPE_INFO_* offsets.
+; Clobbers: AF, BC, DE, HL
+; ---------------------------------------------------------------------------
+rbcp_cmd_get_pipe_info:
+        cp      RBCP_RESET_MARKER
+        jp      z,rbcp_refuse
+        ld      (RBCP_ARG0),a
+        ld      hl,RBCP_GRP_PIPES | (RBCP_PIPES_GET_PIPE_INFO << 8)
+        ld      b,1
+        jr      rbcp_issue_gc
+    endif
+
+    if CONFIG_RBCP_SLOT_POKE
+; ---------------------------------------------------------------------------
+; rbcp_cmd_slot_poke — SLOT_POKE, one byte into a RAM slot
+; In:       A = the byte, E:HL = 24-bit slot offset, C = RAM slot
+; Out:      as rbcp_issue_cmd, or carry set and A = RBCP_ERR_ARG for slot $AA
+; Clobbers: AF, BC, DE, HL
+; ---------------------------------------------------------------------------
+rbcp_cmd_slot_poke:
+        ld      (RBCP_ARG0),a
+        ld      (RBCP_ARG1),hl
+        ld      a,e
+        ld      (RBCP_ARG3),a
+        ld      a,c
+        cp      RBCP_RESET_MARKER
+        jp      z,rbcp_refuse
+        ld      (RBCP_ARG4),a
+        ld      hl,RBCP_GRP_MODIFY | (RBCP_MODIFY_SLOT_POKE << 8)
+        ld      b,5
+        jr      rbcp_issue_gc
+    endif
+
+; ---------------------------------------------------------------------------
+; rbcp_cmd_pipe_write — PIPE_WRITE
+; In:       HL = the bytes, B = count (1-4), C = pipe
+; Out:      as rbcp_issue_cmd.  HL is past the bytes on success, unchanged
+;           on failure.
+; Clobbers: AF, BC, DE
+;
+; A failed write sends none of the bytes, so the same bytes can be sent
+; again.  A write to a full pipe fails.  Four bytes are read from HL whatever
+; the count.
+; ---------------------------------------------------------------------------
+rbcp_cmd_pipe_write:
+        ld      a,c
+        ld      (RBCP_ARG4),a
+        ld      a,b
+        ld      (RBCP_ARG5),a
+        push    hl
+        ld      de,RBCP_ARG0
+        ld      bc,RBCP_PIPE_WRITE_MAX
+        ldir
+        ld      hl,RBCP_GRP_PIPES | (RBCP_PIPES_PIPE_WRITE << 8)
+        ld      b,6
+        call    rbcp_issue_gc
+        pop     hl
+        ret     c
+        ld      a,(RBCP_ARG5)
+        ld      e,a
+        ld      d,0
+        add     hl,de
+        or      a                       ; add hl,de can leave carry set
+        ret
+
+; ---------------------------------------------------------------------------
+; rbcp_cmd_pipe_read — PIPE_READ
+; In:       A = most bytes to read (0 for 256), C = pipe
+; Out:      as rbcp_issue_cmd, or carry set and A = RBCP_ERR_ARG for pipe $AA.
+;           On success BC = bytes read (0-256) and HL = the first of them.
+; Clobbers: AF, BC, DE, HL
+;
+; An empty pipe succeeds with BC = 0.  The read fails where the back
+; channel's data section can't hold 8 bytes plus the count asked for.  The
+; flags and waiting count are at RBCP_DATA_ADDR, at the RBCP_PIPE_READ_*
+; offsets.
+; ---------------------------------------------------------------------------
+rbcp_cmd_pipe_read:
+        ld      (RBCP_ARG0),a
+        ld      a,c
+        cp      RBCP_RESET_MARKER
+        jp      z,rbcp_refuse
+        ld      (RBCP_ARG1),a
+        ld      hl,RBCP_GRP_PIPES | (RBCP_PIPES_PIPE_READ << 8)
+        ld      b,2
+        call    rbcp_issue_gc
+        ret     c
+        ; With FULL set the count field is the count asked for, where 0 means
+        ; 256.  With FULL clear it is the count read.
+        ld      hl,RBCP_DATA_ADDR+RBCP_PIPE_READ_COUNT
+        ld      c,(hl)
+        ld      b,0
+        inc     hl
+        bit     RBCP_PIPE_READ_FULL_BIT,(hl)
+        jr      z,rbcp_pr_counted
+        ld      a,c
+        or      a
+        jr      nz,rbcp_pr_counted
+        inc     b
+rbcp_pr_counted:
+        ld      hl,RBCP_DATA_ADDR+RBCP_PIPE_READ_DATA
+        ret

@@ -1,0 +1,419 @@
+; session.z — RBCP sessions and cassette_server.py requests
+; Copyright (C) 2026 Piers Finlayson <piers@piers.rocks>
+;
+; The installer and the driver both include this after the RBCP library.
+; Define SESSION_TIMEOUT first.  At 0 a request waits for its reply for ever
+; and an RBCP failure sends it again, as Level II waits for a cassette.
+; Otherwise a request fails after SESSION_TIMEOUT wait ticks without a reply,
+; or on the SESSION_RECOVERIES'th RBCP failure.
+;
+; Sessions run in RAM slot 1.  The back channel is part of the active slot, so
+; a session in slot 0 would write over Level II BASIC.
+;
+; sess_basic must hold BASIC's byte at SLOT_CHECK before the first session.
+
+; ---------------------------------------------------------------------------
+; sess_open — open a session in the session slot
+; Out:      carry clear, or carry set and A = an RBCP error
+; Clobbers: AF, BC, DE, HL
+;
+; Interrupts must be off.  The session slot may be active after a failure.
+; ---------------------------------------------------------------------------
+sess_open:
+        ld      a,REFRESH_PAGE
+        ld      i,a
+        ld      a,SESSION_SLOT
+        call    rbcp_cmd_switch_slot
+        call    rbcp_choose_values
+        jp      rbcp_cmd_enter_cmd_resp
+
+; ---------------------------------------------------------------------------
+; sess_close   — end the session and serve BASIC again
+; sess_recover — serve BASIC again whatever state the device was left in
+; Clobbers: AF, BC, DE, HL
+;
+; Interrupts must be off.  Both return once SLOT_CHECK reads as BASIC's byte,
+; recovering again until it does.  SWITCH_AND_EXIT has no response, so the
+; read is the only sign it took effect.  SLOT_CHECK isn't in the command
+; page, so the device doesn't take the read as a command byte.
+; ---------------------------------------------------------------------------
+sess_close:
+        ld      a,BASIC_SLOT
+        call    rbcp_cmd_switch_and_exit
+sess_check:
+        ld      a,(SLOT_CHECK)
+        ld      hl,sess_basic
+        cp      (hl)
+        ret     z
+sess_recover:
+        call    rbcp_reset
+        ld      a,BASIC_SLOT
+        call    rbcp_cmd_switch_slot
+        jr      sess_check
+
+        assert SLOT_CHECK >> 8 != CONFIG_RBCP_CMD_PAGE_ABS >> 8
+
+; ---------------------------------------------------------------------------
+; exchange — send a request to cassette_server.py and wait for its reply
+; In:       HL = the request frame.  Its op, n and n data bytes are set, and
+;           it has room for CAS_FRAME and seq before them and the CRC
+;           after.
+;           DE = where the reply's data goes, C = the most data it can have
+; Out:      A = the reply's data length and carry clear, or with
+;           SESSION_TIMEOUT carry set and A = an RBCP error or
+;           TX_ERR_NO_REPLY
+; Clobbers: AF, BC, DE, HL
+;
+; The frame gets the next seq.  It is sent again with the same seq after an
+; RBCP failure, after TX_RESEND wait ticks without the reply, and after a
+; reply with more data than C.  The IN pipe is drained before each send.  A
+; reply with another seq is skipped.  Interrupts are off throughout and put
+; back as they were.
+; ---------------------------------------------------------------------------
+exchange:
+        ld      (tx_frame),hl
+        ld      (tx_reply),de
+        ld      a,c
+        ld      (tx_max),a
+    if SESSION_TIMEOUT
+        ld      a,SESSION_TIMEOUT
+        ld      (tx_ticks),a
+        ld      a,SESSION_RECOVERIES
+        ld      (tx_recoveries),a
+    endif
+        ld      a,(tx_seq)
+        inc     a
+        ld      (tx_seq),a
+        ld      (hl),CAS_FRAME
+        inc     hl
+        ld      (hl),a
+        ld      d,h
+        ld      e,l
+        inc     hl
+        inc     hl
+        ld      a,(hl)                  ; n
+        add     a,CAS_FRAME_EXTRA
+        ld      (tx_frame_len),a
+        sub     CAS_FRAME_EXTRA-3
+        ld      c,a                     ; seq, op, n and the data
+        ld      hl,$FFFF
+tx_crc:
+        ld      a,(de)
+        inc     de
+        call    crc_byte
+        dec     c
+        jr      nz,tx_crc
+        ex      de,hl
+        ld      (hl),d
+        inc     hl
+        ld      (hl),e
+
+        ld      a,i                     ; P/V = IFF2
+        di
+        push    af
+
+tx_open:
+        call    sess_open
+        jp      c,tx_fail
+
+tx_send_frame:
+        ld      a,(sess_pipe_in)
+        ld      c,a
+        ld      a,RD_MAX
+        call    rbcp_cmd_pipe_read
+        jp      c,tx_fail
+        ld      a,b
+        or      c
+        jr      nz,tx_send_frame
+
+        xor     a
+        ld      (tx_hdr_got),a
+        ld      a,TX_RESEND
+        ld      (tx_resend_ticks),a
+        ld      hl,(tx_frame)
+        ld      (tx_send_ptr),hl
+        ld      a,(tx_frame_len)
+        ld      (tx_send_left),a
+        call    tx_progress
+tx_send:
+        ld      hl,(tx_send_ptr)
+        ld      a,(tx_send_left)
+        ld      b,RBCP_PIPE_WRITE_MAX
+        cp      b
+        jr      nc,tx_send_b
+        ld      b,a
+tx_send_b:
+        ld      a,(sess_pipe_out)
+        ld      c,a
+        push    bc
+        call    rbcp_cmd_pipe_write
+        pop     bc
+        jr      nc,tx_sent
+        cp      RBCP_ERR_RESPONSE       ; the pipe is full
+        jp      nz,tx_fail
+        call    tx_empty
+        jp      c,tx_fail
+        jr      z,tx_send_frame
+        jr      tx_send
+tx_sent:
+        ld      (tx_send_ptr),hl
+        call    tx_progress
+        ld      hl,tx_send_left
+        ld      a,(hl)
+        sub     b
+        ld      (hl),a
+        jr      nz,tx_send
+
+; The reply's header is read first, then its data.  Neither read asks for
+; more than is left of it, so a reply never runs into the next.
+tx_poll:
+        ld      a,(tx_hdr_got)
+        cp      2
+        jr      nc,tx_poll_data
+        ld      b,a
+        ld      a,2
+        sub     b
+        jr      tx_read
+tx_poll_data:
+        ld      a,(tx_left)
+        cp      RD_MAX+1
+        jr      c,tx_read
+        ld      a,RD_MAX
+tx_read:
+        ld      e,a
+        ld      a,(sess_pipe_in)
+        ld      c,a
+        ld      a,e
+        call    rbcp_cmd_pipe_read
+        jp      c,tx_fail
+        ld      a,b
+        or      c
+        jr      nz,tx_got
+        call    tx_empty
+        jp      c,tx_fail
+        jp      z,tx_send_frame
+        jp      tx_poll
+
+; BC = the bytes read, at most RD_MAX, and HL = the first.
+tx_got:
+        call    tx_progress
+        ld      a,(tx_hdr_got)
+        cp      2
+        jr      nc,tx_got_data
+        ld      e,a
+        ld      d,0
+        add     a,c
+        ld      (tx_hdr_got),a
+        push    hl
+        ld      hl,tx_hdr
+        add     hl,de
+        ex      de,hl
+        pop     hl
+        ldir
+        cp      2
+        jr      c,tx_poll
+
+        ld      a,(tx_hdr+1)
+        ld      (tx_left),a
+        ld      b,a
+        ld      a,(tx_seq)
+        ld      hl,tx_hdr
+        cp      (hl)
+        ld      a,0
+        jr      nz,tx_keep_set          ; another request's reply
+        ld      a,(tx_max)
+        cp      b
+        jp      c,tx_send_frame         ; more data than asked for
+        ld      hl,(tx_reply)
+        ld      (tx_dst),hl
+        ld      a,1
+tx_keep_set:
+        ld      (tx_keep),a
+        jr      tx_check_left
+
+tx_got_data:
+        ld      a,(tx_keep)
+        or      a
+        jr      z,tx_dropped
+        ld      de,(tx_dst)
+        push    bc
+        ldir
+        pop     bc
+        ld      (tx_dst),de
+tx_dropped:
+        ld      hl,tx_left
+        ld      a,(hl)
+        sub     c
+        ld      (hl),a
+tx_check_left:
+        ld      a,(tx_left)
+        or      a
+        jp      nz,tx_poll
+        ld      a,(tx_keep)
+        or      a
+        jr      nz,tx_done
+        ld      (tx_hdr_got),a
+        jp      tx_poll
+
+tx_done:
+        call    sess_close
+        call    unblink
+        ld      a,(tx_hdr+1)
+        or      a
+        jr      tx_exit
+
+tx_fail:
+        push    af
+        call    sess_recover
+        pop     af
+    if SESSION_TIMEOUT
+        cp      TX_ERR_NO_REPLY
+        jr      z,tx_give_up
+        ld      hl,tx_recoveries
+        dec     (hl)
+        jr      z,tx_give_up
+    endif
+        call    wait_tick
+        jp      tx_open
+    if SESSION_TIMEOUT
+tx_give_up:
+        push    af
+        call    unblink
+        pop     af
+        scf
+    endif
+
+; Carry and A are the result.  BIT leaves both alone.
+tx_exit:
+        pop     hl
+        bit     2,l                     ; P/V, which was IFF2
+        ret     z
+        ei
+        ret
+
+; ---------------------------------------------------------------------------
+; crc_byte — add a byte to a CRC-16/CCITT-FALSE
+; In:       A = the byte, HL = the CRC so far
+; Out:      HL = the CRC
+; Clobbers: AF, B
+; ---------------------------------------------------------------------------
+crc_byte:
+        xor     h
+        ld      h,a
+        ld      b,8
+crc_bit:
+        add     hl,hl
+        jr      nc,crc_next
+        ld      a,h
+        xor     CRC_POLY >> 8
+        ld      h,a
+        ld      a,l
+        xor     CRC_POLY & $FF
+        ld      l,a
+crc_next:
+        djnz    crc_bit
+        ret
+
+; ---------------------------------------------------------------------------
+; tx_progress — start counting empty polls again
+; Clobbers: nothing
+; ---------------------------------------------------------------------------
+tx_progress:
+        push    af
+        ld      a,TX_POLLS
+        ld      (tx_idle),a
+        pop     af
+        ret
+
+; ---------------------------------------------------------------------------
+; tx_empty — count a poll that moved nothing, and wait about 2ms
+; Out:      carry set and A = an RBCP error or TX_ERR_NO_REPLY, or carry
+;           clear and Z set where the frame is due to be sent again
+; Clobbers: AF, BC, DE, HL
+;
+; After TX_POLLS of them the session closes for a wait tick and opens again,
+; so that BASIC is served for most of a long wait.
+; ---------------------------------------------------------------------------
+tx_empty:
+        ld      b,0
+        djnz    $
+        or      a
+        ld      hl,tx_idle
+        dec     (hl)
+        ret     nz
+        call    tx_progress
+        call    sess_close
+        call    wait_tick
+    if SESSION_TIMEOUT
+        ld      hl,tx_ticks
+        dec     (hl)
+        ld      a,TX_ERR_NO_REPLY
+        scf
+        ret     z
+    endif
+        call    sess_open
+        ret     c
+        ld      hl,tx_resend_ticks
+        dec     (hl)
+        ret
+
+; ---------------------------------------------------------------------------
+; wait_tick — toggle the blink and wait about 0.2s
+; Clobbers: AF, BC, E, HL
+; ---------------------------------------------------------------------------
+wait_tick:
+        call    blink
+        ld      e,7
+wt_loop:
+        call    rbcp_pause
+        dec     e
+        jr      nz,wt_loop
+        ret
+
+; ---------------------------------------------------------------------------
+; unblink — put the blink character back as it was
+; blink   — toggle bit 7 of the blink character
+; Clobbers: AF, HL
+; ---------------------------------------------------------------------------
+unblink:
+        ld      a,(blink_on)
+        or      a
+        ret     z
+blink:
+        ld      hl,STAR_RIGHT
+        ld      a,(hl)
+        xor     $80
+        ld      (hl),a
+        ld      hl,blink_on
+        ld      a,(hl)
+        xor     1
+        ld      (hl),a
+        ret
+
+; ---------------------------------------------------------------------------
+; Variables.  The installer stores the pipes, sess_basic and tx_seq in the
+; driver's copy.
+; ---------------------------------------------------------------------------
+sess_pipe_out:  defb 0
+sess_pipe_in:   defb 0
+sess_basic:     defb 0
+tx_seq:         defb 0
+blink_on:       defb 0
+
+tx_frame:       defw 0
+tx_frame_len:   defb 0
+tx_reply:       defw 0
+tx_max:         defb 0
+tx_send_ptr:    defw 0
+tx_send_left:   defb 0
+tx_hdr:         defs 2                  ; the reply's seq and n
+tx_hdr_got:     defb 0
+tx_keep:        defb 0                  ; non-zero where the data is the reply
+tx_dst:         defw 0
+tx_left:        defb 0
+tx_idle:        defb 0
+tx_resend_ticks: defb 0
+    if SESSION_TIMEOUT
+tx_ticks:       defb 0
+tx_recoveries:  defb 0
+    endif

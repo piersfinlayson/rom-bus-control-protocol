@@ -1,0 +1,20 @@
+; rbcp_vars.z — RBCP library variables
+; Copyright (C) 2026 Piers Finlayson <piers@piers.rocks>
+;
+; Include this file in RAM.  The variables are labels, so they move with the
+; code when it is relocated.
+;
+; RBCP_GROUP, RBCP_CMD and the arguments are in the order they are sent.
+
+RBCP_SAVED_TOK:     defs 1
+RBCP_GROUP:         defs 1
+RBCP_CMD:           defs 1
+RBCP_ARG0:          defs 1
+RBCP_ARG1:          defs 1
+RBCP_ARG2:          defs 1
+RBCP_ARG3:          defs 1
+RBCP_ARG4:          defs 1
+RBCP_ARG5:          defs 1
+RBCP_ARG6:          defs 1
+RBCP_ARG7:          defs 1
+RBCP_ARG8:          defs 1

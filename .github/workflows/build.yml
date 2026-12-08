@@ -1402,3 +1402,208 @@ jobs:
         run: |
           wmake clean
           if (Test-Path build) { throw "build/ survived wmake clean" }
+
+  build-trs80-vcr-cmd:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install bison
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bison
+
+      # zmac is not packaged.  The hash pins the upstream zip.
+      - name: Build zmac
+        run: |
+          curl -sSfLo zmac.zip http://48k.ca/zmac.zip
+          echo "9f6ec3150cce579876134c078ff91d413d57ffca0162b279925db47f79a504e1  zmac.zip" | sha256sum -c -
+          mkdir zmac
+          unzip -q zmac.zip -d zmac
+          make -C zmac/src YACC="bison -y"
+          echo "$PWD/zmac/src" >> "$GITHUB_PATH"
+
+      - name: Build trs80-vcr-cmd
+        working-directory: reference/host/z80/trs80-vcr/cmd
+        run: make
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: trs80-vcr-cmd
+          path: reference/host/z80/trs80-vcr/cmd/build/casdrv.cmd
+
+  trs80-vcr-cmd-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install bison, MAME and pyserial
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bison mame python3-serial
+
+      - name: Build zmac
+        run: |
+          curl -sSfLo zmac.zip http://48k.ca/zmac.zip
+          echo "9f6ec3150cce579876134c078ff91d413d57ffca0162b279925db47f79a504e1  zmac.zip" | sha256sum -c -
+          mkdir zmac
+          unzip -q zmac.zip -d zmac
+          make -C zmac/src YACC="bison -y"
+          echo "$PWD/zmac/src" >> "$GITHUB_PATH"
+
+      # trs80l2.zip holds Level II v1.2 and v1.3.  run.sh checks each ROM's CRC.
+      - name: Fetch the machine ROMs
+        run: |
+          roms="$RUNNER_TEMP/trs80-roms"
+          base=https://raw.githubusercontent.com/Abdess/retrobios/00174538b243c0bcaaa6d3d82947e23f146aea57/bios
+          mkdir -p "$roms"
+          curl -sSfLo "$roms/trs80l2.zip" "$base/Arcade/MAME/trs80l2.zip"
+          curl -sSfLo "$roms/trs80.zip" "$base/Tandy/TRS-80/trs80.zip"
+          cd "$roms"
+          sha256sum -c - <<'EOF'
+          f5440c7317270f83e53d34720b590ad00c80a2caf7699205ee17c1b2b3d9826c  trs80l2.zip
+          ca5e2550c9c097e23a1828ae7f4338f7962520335c83b78710a89f316d4d2831  trs80.zip
+          EOF
+
+      - name: Fetch the test .CAS files
+        run: |
+          cas="$RUNNER_TEMP/cas-files"
+          mkdir -p "$cas"
+          for t in meteor robot startrek taipan; do
+              curl -sSfLo "$cas/$t.cas" \
+                https://www.classic-computers.org.nz/system-80/cassettes/$t.cas
+          done
+          cd "$cas"
+          sha256sum -c - <<'EOF'
+          aa04910921963de5ab8446ac7dd60bfd7e4ae1e163f013c9b21322cff4f9244f  meteor.cas
+          37deeb7d7f9dad23a97e83241979a3a815b1cf8bc89086015c620ce4fa347090  robot.cas
+          720b21f1e24257bcfb10d3976ec4504856d57deb0ef9a57b6a235af4fabc8b45  startrek.cas
+          97e7246dc3237fd6f1c5168851a86eaccdff1755f7fa4f671f0d78d4f25f6cca  taipan.cas
+          EOF
+
+      - name: Test cassette_server.py
+        working-directory: reference/host/z80/trs80-vcr/cmd
+        env:
+          TRS80_CAS_DIR: ${{ runner.temp }}/cas-files
+        run: /usr/bin/python3 test/test_cassette_server.py
+
+      - name: Run the harness's self-check under MAME
+        working-directory: reference/host/z80/trs80-vcr/cmd
+        env:
+          PYTHON: /usr/bin/python3
+        run: |
+          test/run.sh "$RUNNER_TEMP/trs80-roms" "$RUNNER_TEMP/trs80-roms" \
+              "$RUNNER_TEMP/cas-files"
+
+      # casdrv.sh displays each run's RBCP_SEED.  A run with that seed puts the
+      # device's log lines and faults in the same places.
+      - name: Run CASDRV under MAME
+        working-directory: reference/host/z80/trs80-vcr/cmd
+        env:
+          PYTHON: /usr/bin/python3
+        run: |
+          cas="$RUNNER_TEMP/cas-files"
+          test/casdrv.sh "$RUNNER_TEMP/trs80-roms" "$RUNNER_TEMP/trs80-roms" \
+              "$cas/meteor.cas" "$cas/robot.cas" "$cas/taipan.cas"
+
+  build-trs80-vcr-rom:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install bison
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bison
+
+      # zmac is not packaged.  The hash pins the upstream zip.
+      - name: Build zmac
+        run: |
+          curl -sSfLo zmac.zip http://48k.ca/zmac.zip
+          echo "9f6ec3150cce579876134c078ff91d413d57ffca0162b279925db47f79a504e1  zmac.zip" | sha256sum -c -
+          mkdir zmac
+          unzip -q zmac.zip -d zmac
+          make -C zmac/src YACC="bison -y"
+          echo "$PWD/zmac/src" >> "$GITHUB_PATH"
+
+      - name: Build trs80-vcr-rom
+        working-directory: reference/host/z80/trs80-vcr/rom
+        run: make
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: trs80-vcr-rom
+          path: |
+            reference/host/z80/trs80-vcr/rom/build/image1.hex
+            reference/host/z80/trs80-vcr/rom/build/image2.hex
+            reference/host/z80/trs80-vcr/rom/build/make_images.py
+
+  trs80-vcr-rom-test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install bison, MAME and pyserial
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bison mame python3-serial
+
+      - name: Build zmac
+        run: |
+          curl -sSfLo zmac.zip http://48k.ca/zmac.zip
+          echo "9f6ec3150cce579876134c078ff91d413d57ffca0162b279925db47f79a504e1  zmac.zip" | sha256sum -c -
+          mkdir zmac
+          unzip -q zmac.zip -d zmac
+          make -C zmac/src YACC="bison -y"
+          echo "$PWD/zmac/src" >> "$GITHUB_PATH"
+
+      # trs80l2.zip holds Level II v1.2 and v1.3.  run.sh checks each ROM's CRC.
+      - name: Fetch the machine ROMs
+        run: |
+          roms="$RUNNER_TEMP/trs80-roms"
+          base=https://raw.githubusercontent.com/Abdess/retrobios/00174538b243c0bcaaa6d3d82947e23f146aea57/bios
+          mkdir -p "$roms"
+          curl -sSfLo "$roms/trs80l2.zip" "$base/Arcade/MAME/trs80l2.zip"
+          curl -sSfLo "$roms/trs80.zip" "$base/Tandy/TRS-80/trs80.zip"
+          cd "$roms"
+          sha256sum -c - <<'EOF'
+          f5440c7317270f83e53d34720b590ad00c80a2caf7699205ee17c1b2b3d9826c  trs80l2.zip
+          ca5e2550c9c097e23a1828ae7f4338f7962520335c83b78710a89f316d4d2831  trs80.zip
+          EOF
+
+      - name: Fetch the test .CAS files
+        run: |
+          cas="$RUNNER_TEMP/cas-files"
+          mkdir -p "$cas"
+          for t in meteor robot taipan; do
+              curl -sSfLo "$cas/$t.cas" \
+                https://www.classic-computers.org.nz/system-80/cassettes/$t.cas
+          done
+          cd "$cas"
+          sha256sum -c - <<'EOF'
+          aa04910921963de5ab8446ac7dd60bfd7e4ae1e163f013c9b21322cff4f9244f  meteor.cas
+          37deeb7d7f9dad23a97e83241979a3a815b1cf8bc89086015c620ce4fa347090  robot.cas
+          97e7246dc3237fd6f1c5168851a86eaccdff1755f7fa4f671f0d78d4f25f6cca  taipan.cas
+          EOF
+
+      - name: Boot image 1 under MAME
+        working-directory: reference/host/z80/trs80-vcr/rom
+        env:
+          PYTHON: /usr/bin/python3
+        run: |
+          make
+          test/run.sh "$RUNNER_TEMP/trs80-roms" "$RUNNER_TEMP/trs80-roms" \
+              "$RUNNER_TEMP/cas-files"
+
+      # images.sh displays each run's RBCP_SEED.  A run with that seed puts the
+      # device's log lines and faults in the same places.
+      - name: Run the images under MAME
+        working-directory: reference/host/z80/trs80-vcr/rom
+        env:
+          PYTHON: /usr/bin/python3
+        run: |
+          cas="$RUNNER_TEMP/cas-files"
+          test/images.sh "$RUNNER_TEMP/trs80-roms" "$RUNNER_TEMP/trs80-roms" \
+              "$cas/meteor.cas" "$cas/robot.cas" "$cas/taipan.cas"

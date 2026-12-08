@@ -34,13 +34,14 @@ REPO = "https://github.com/piersfinlayson/rom-bus-control-protocol/tree/main/"
 # The ROM images are grouped under the plugin they need.
 COLLECTION = "host-control"
 
-# APP_VERSION or CFG_VERSION as ca65, vasm and C define it.
+# APP_VERSION or CFG_VERSION as ca65, vasm, zmac and C define it.
 VERSION_FORMS = (
     r'^\s*\.define\s+(?:APP|CFG)_VERSION\s+"([^"]*)"',
     r'^(?:APP|CFG)_VERSION\s+MACRO\s*\n\s*DC\.B\s+"([^"]*)"',
+    r'^(?:APP|CFG)_VERSION\s+macro\s*\n\s*defb\s+"([^"]*)"',
     r'^\s*#define\s+(?:APP|CFG)_VERSION\s+"([^"]*)"',
 )
-SOURCE_SUFFIXES = (".s", ".h", ".c", ".inc")
+SOURCE_SUFFIXES = (".s", ".h", ".c", ".inc", ".z")
 
 # Where each kind lives. The manifest key differs because the two sections of
 # the site mean different things to someone reading it.
@@ -141,7 +142,7 @@ def source_version(app_id, app):
 def publish(images, app_id, version, binaries):
     app = apps.load().get(app_id)
     if not app:
-        die("there isn't an app.json in a directory called %s" % app_id)
+        die("there isn't an app.json with the id %s" % app_id)
     if app["kind"] not in KINDS:
         die("%s: kind %s isn't one of %s"
             % (app_id, app["kind"], ", ".join(KINDS)))

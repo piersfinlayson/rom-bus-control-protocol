@@ -1,0 +1,167 @@
+; rbcp_defs.z — RBCP constants and back channel addresses
+; Copyright (C) 2026 Piers Finlayson <piers@piers.rocks>
+;
+; Include the application's rbcp_config.z before this file.  It contains
+; definitions only.
+;
+; For an 8-bit ROM.  Command byte n is a read of the command page's CPU
+; address plus n, and back channel byte N is at the back channel's CPU address
+; plus N.
+;
+; zmac symbols aren't case sensitive, so a command's constant starts with its
+; group, for example RBCP_PIPES_PIPE_READ, to differ from the routine
+; rbcp_cmd_pipe_read.
+
+; ---------------------------------------------------------------------------
+; Build switches.  Each defaults to 1.  Set one to 0 before including this
+; file to leave its routines out.
+; ---------------------------------------------------------------------------
+    ifndef CONFIG_RBCP_DISCOVERY
+CONFIG_RBCP_DISCOVERY       equ 1       ; GET_PROTOCOL_VERSION, GET_PIPE_*
+    endif
+    ifndef CONFIG_RBCP_SLOT_POKE
+CONFIG_RBCP_SLOT_POKE       equ 1       ; SLOT_POKE
+    endif
+    ifndef CONFIG_RBCP_RESTORE
+CONFIG_RBCP_RESTORE         equ 1       ; EXIT_CMD_RESP_RESTORE
+    endif
+    ifndef CONFIG_RBCP_CHOOSE_VALUES
+CONFIG_RBCP_CHOOSE_VALUES   equ 1       ; rbcp_choose_values
+    endif
+
+; ---------------------------------------------------------------------------
+; The protocol version the library is written for
+; ---------------------------------------------------------------------------
+RBCP_SUPPORTED_MAJOR        equ 0
+RBCP_SUPPORTED_MINOR        equ 1
+RBCP_SUPPORTED_PATCH        equ 2
+
+; ---------------------------------------------------------------------------
+; ENTER_CMD_RESP's arguments, from the config's CPU addresses
+; ---------------------------------------------------------------------------
+RBCP_CMD_PAGE_REL           equ (CONFIG_RBCP_CMD_PAGE_ABS-CONFIG_ROM_BASE) >> 8
+RBCP_BCH_START              equ CONFIG_RBCP_BCH_ABS-CONFIG_ROM_BASE
+
+RBCP_COMPLETE               equ CONFIG_RBCP_COMPLETE
+RBCP_PENDING                equ (~CONFIG_RBCP_COMPLETE) & $FF
+RBCP_STATUS_OK              equ CONFIG_RBCP_STATUS_OK
+RBCP_FAILED                 equ (~CONFIG_RBCP_STATUS_OK) & $FF
+
+; ---------------------------------------------------------------------------
+; The knock, "!RBCP!"
+; ---------------------------------------------------------------------------
+RBCP_KNOCK_0                equ $21
+RBCP_KNOCK_1                equ $52
+RBCP_KNOCK_2                equ $42
+RBCP_KNOCK_3                equ $43
+RBCP_KNOCK_4                equ $50
+RBCP_KNOCK_5                equ $21
+RBCP_KNOCK_LEN              equ 6
+
+; $AA as a final argument starts RBCP_RESET.
+RBCP_RESET_MARKER           equ $AA
+
+; ---------------------------------------------------------------------------
+; Command groups and commands
+; ---------------------------------------------------------------------------
+RBCP_GRP_CTRL               equ $00
+RBCP_CTRL_NOP               equ $00
+RBCP_CTRL_ENTER_CMD_RESP    equ $01
+RBCP_CTRL_EXIT_CMD_RESP_ACK equ $02
+RBCP_CTRL_EXIT_CMD_RESP_SILENT equ $03
+RBCP_CTRL_SWITCH_AND_EXIT   equ $04
+RBCP_CTRL_LOAD_AND_EXIT     equ $05
+RBCP_CTRL_EXIT_CMD_RESP_RESTORE equ $06
+
+RBCP_GRP_READ               equ $01
+RBCP_READ_GET_PROTOCOL_VERSION equ $06
+RBCP_READ_SLOT_PEEK         equ $07
+
+RBCP_GRP_MODIFY             equ $02
+RBCP_MODIFY_SLOT_POKE       equ $00
+RBCP_MODIFY_SWITCH_SLOT     equ $01
+RBCP_MODIFY_LOAD_SLOT       equ $02
+
+RBCP_GRP_PIPES              equ $04
+RBCP_PIPES_GET_PIPE_CAPABILITY equ $00
+RBCP_PIPES_GET_PIPE_INFO    equ $01
+RBCP_PIPES_PIPE_WRITE       equ $02
+RBCP_PIPES_PIPE_READ        equ $03
+
+RBCP_GRP_RESET              equ $AA
+RBCP_RESET_RBCP_RESET       equ $AA
+
+; Largest PIPE_WRITE payload
+RBCP_PIPE_WRITE_MAX         equ 4
+
+; Most bytes EXIT_CMD_RESP_RESTORE writes
+RBCP_RESTORE_MAX            equ 8
+
+; ---------------------------------------------------------------------------
+; Reply field offsets, from RBCP_DATA_ADDR
+; ---------------------------------------------------------------------------
+; GET_PROTOCOL_VERSION
+RBCP_PROTO_MAJOR            equ 0
+RBCP_PROTO_MINOR            equ 1
+RBCP_PROTO_PATCH            equ 2
+; GET_PIPE_CAPABILITY
+RBCP_PIPE_CAP_COUNT         equ 0
+; GET_PIPE_INFO
+RBCP_PIPE_INFO_TYPE         equ 0
+RBCP_PIPE_INFO_FLAGS        equ 1
+RBCP_PIPE_INFO_FREE         equ 2       ; free OUT space, at most $FF
+RBCP_PIPE_INFO_WAITING      equ 3       ; IN bytes waiting, at most $FF
+RBCP_PIPE_INFO_FAR_END      equ 4
+; GET_PIPE_INFO flag bits.  At least one of OUT and IN is set.
+RBCP_PIPE_FLAG_OUT          equ $01     ; host to device
+RBCP_PIPE_FLAG_IN           equ $02     ; device to host
+RBCP_PIPE_FLAG_ATTACH_KNOWN equ $04     ; the device reports attachment
+RBCP_PIPE_FLAG_ATTACHED     equ $08     ; valid only with ATTACH_KNOWN set
+; PIPE_READ
+RBCP_PIPE_READ_COUNT        equ 0       ; bytes returned, with FULL clear
+RBCP_PIPE_READ_FLAGS        equ 1
+RBCP_PIPE_READ_WAITING      equ 2       ; IN bytes left, at most $FF
+RBCP_PIPE_READ_DATA         equ 8
+; PIPE_READ flag bits
+RBCP_PIPE_READ_FLAG_OVERRUN equ $01     ; bytes were discarded
+RBCP_PIPE_READ_FLAG_FULL    equ $02     ; all the bytes asked for were returned
+RBCP_PIPE_READ_FULL_BIT     equ 1
+; Pipe types
+RBCP_PIPE_TYPE_RAW          equ $00
+; Far end types
+RBCP_FAR_END_UNSPEC         equ $00
+RBCP_FAR_END_USB_CDC        equ $01
+RBCP_FAR_END_NETWORK        equ $02
+RBCP_FAR_END_SERIAL         equ $03
+
+; ---------------------------------------------------------------------------
+; Back channel CPU addresses
+; ---------------------------------------------------------------------------
+RBCP_TOKEN_LSB_ADDR         equ CONFIG_RBCP_BCH_ABS+2
+RBCP_PROGRESS_ADDR          equ CONFIG_RBCP_BCH_ABS+4
+RBCP_RESPONSE_ADDR          equ CONFIG_RBCP_BCH_ABS+5
+RBCP_DATA_ADDR              equ CONFIG_RBCP_BCH_ABS+8
+
+; ---------------------------------------------------------------------------
+; Error codes, returned in A with carry set
+; ---------------------------------------------------------------------------
+RBCP_ERR_TOKEN              equ 1       ; the token didn't change
+RBCP_ERR_PROGRESS           equ 2       ; progress didn't reach complete
+RBCP_ERR_RESPONSE           equ 3       ; the device reported failure
+RBCP_ERR_ARG                equ 4       ; $AA in a final argument, nothing sent
+RBCP_ERR_VERSION            equ 5       ; the device's protocol version isn't supported
+
+; ---------------------------------------------------------------------------
+; Build-time checks
+; ---------------------------------------------------------------------------
+        assert (CONFIG_ROM_BASE & $FF) == 0
+        assert (CONFIG_RBCP_CMD_PAGE_ABS & $FF) == 0
+        assert CONFIG_RBCP_CMD_PAGE_ABS >= CONFIG_ROM_BASE
+        assert CONFIG_RBCP_CMD_PAGE_ABS-CONFIG_ROM_BASE < CONFIG_ROM_KB*1024
+        assert (RBCP_BCH_START & 3) == 0
+        assert CONFIG_RBCP_BCH_ABS >= CONFIG_ROM_BASE
+        assert RBCP_BCH_START+CONFIG_RBCP_BCH_SIZE <= CONFIG_ROM_KB*1024
+        assert CONFIG_RBCP_BCH_SIZE >= 8
+        assert (RBCP_BCH_START+CONFIG_RBCP_BCH_SIZE <= RBCP_CMD_PAGE_REL*256) || (RBCP_BCH_START >= RBCP_CMD_PAGE_REL*256+256)
+        assert CONFIG_RBCP_COMPLETE != $AA
+        assert CONFIG_RBCP_STATUS_OK != $AA

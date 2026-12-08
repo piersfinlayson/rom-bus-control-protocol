@@ -1,0 +1,98 @@
+; casdrv_defs.z — Level II BASIC addresses and the cassette_server.py protocol
+; Copyright (C) 2026 Piers Finlayson <piers@piers.rocks>
+;
+; Definitions only.  The installer and the driver both include it.
+
+; ---------------------------------------------------------------------------
+; Level II cassette routines the installer patches
+; ---------------------------------------------------------------------------
+L2_MOTOR_OFF        equ $01F8
+L2_READ_BYTE        equ $0235
+L2_WRITE_BYTE       equ $0264
+L2_WRITE_LEADER     equ $0287
+L2_READ_LEADER      equ $0296
+
+; Where SYSTEM's call to $0293 returns.  $0293 goes on into L2_READ_LEADER
+; with HL at the name typed at *?, which ends in 0 and is compared up to
+; L2_NAME_MAX bytes.
+L2_SYSTEM_FIND_RET  equ $02D1
+L2_NAME_MAX         equ 6
+
+; ---------------------------------------------------------------------------
+; Level II BASIC's cold start, which the installer runs in pieces so that it
+; can set the top of memory
+; ---------------------------------------------------------------------------
+L2_DCB_ROM          equ $06D2   ; copied to L2_DCB_RAM
+L2_DCB_RAM          equ $4000
+L2_DCB_LEN          equ $36
+L2_ZERO_LEN         equ $27     ; bytes cleared after the copy
+L2_INIT             equ $0075   ; initialisation up to and including CLS
+L2_INIT_LEN         equ $40
+L2_SET_TOP          equ $00E8   ; HL = top of memory, then NEW and READY
+
+; ---------------------------------------------------------------------------
+; Model I hardware
+; ---------------------------------------------------------------------------
+SCREEN              equ $3C00   ; 64 x 16 characters
+SCREEN_WIDTH        equ 64
+SCREEN_SIZE         equ 1024
+KEYBOARD_ALL        equ $38FF   ; every keyboard row at once
+PORT_CASSETTE       equ $FF
+PORT_SHADOW         equ $403D   ; Level II's copy of the last write to $FF
+MOTOR_OFF_MASK      equ $FB
+
+; The asterisks Level II displays while a cassette loads.  The driver toggles bit
+; 7 of the right-hand one while it waits for cassette_server.py.
+STAR_LEFT           equ $3C3E
+STAR_RIGHT          equ $3C3F
+STAR                equ '*'
+
+; ---------------------------------------------------------------------------
+; RBCP
+; ---------------------------------------------------------------------------
+BASIC_SLOT          equ 0       ; RAM slot holding Level II BASIC
+SESSION_SLOT        equ 1       ; RAM slot sessions run in
+REFRESH_PAGE        equ $40     ; for I, so that refresh cycles miss the ROM
+
+; A back channel byte outside the command page.  Read after a session, it is
+; BASIC's byte only where slot 0 is served.
+SLOT_CHECK          equ CONFIG_RBCP_BCH_ABS+4
+
+; ---------------------------------------------------------------------------
+; cassette_server.py requests
+;
+; A request is CAS_FRAME, seq, op, n, n data bytes, then the
+; CRC-16/CCITT-FALSE of seq to the last data byte, high byte first.  A reply
+; is seq, n, then n data bytes.
+; ---------------------------------------------------------------------------
+CAS_FRAME           equ $FE
+CAS_FRAME_HEAD      equ 4       ; bytes before the data
+CAS_FRAME_EXTRA     equ 6       ; bytes besides the data
+CRC_POLY            equ $1021
+
+CAS_READ            equ $01     ; count, reply the bytes
+CAS_FIND            equ $02     ; unread bytes and SYSTEM's name, reply 0
+                                ; found or 1 empty cassette
+CAS_START           equ $03     ; reply 0
+CAS_WRITE           equ $04     ; the bytes, reply 0 or 1
+CAS_END             equ $05     ; reply 0 or 1
+CAS_HELLO           equ $06     ; reply CAS_HELLO_REPLY
+CAS_HELLO_REPLY     equ 'T' | ($03 << 8)
+CAS_DATA_MAX        equ 240
+
+; The byte after a leader
+CAS_SYNC            equ $A5
+
+; READ fills the back channel less the response and PIPE_READ headers.
+RD_MAX              equ CONFIG_RBCP_BCH_SIZE-8-8
+WR_MAX              equ 64      ; bytes sent in one WRITE
+
+; Wait for cassette_server.py's reply.  A wait tick is a session closed for
+; about 0.2s.  TX_POLLS empty PIPE_READs about 2ms apart end a session's wait.
+; A request is sent again after TX_RESEND wait ticks, about 1s.
+TX_POLLS            equ 50
+TX_RESEND           equ 3
+TX_ERR_NO_REPLY     equ $10     ; beside the RBCP_ERR_* codes
+
+        assert RD_MAX <= CAS_DATA_MAX
+        assert WR_MAX <= CAS_DATA_MAX

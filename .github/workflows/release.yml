@@ -43,6 +43,17 @@ jobs:
           make -C vasm CPU=m68k SYNTAX=mot
           echo "$PWD/vasm" >> "$GITHUB_PATH"
 
+      # zmac is not packaged.  The hash pins the upstream zip.
+      - name: Build zmac
+        run: |
+          sudo apt-get install -y bison
+          curl -sSfLo zmac.zip http://48k.ca/zmac.zip
+          echo "9f6ec3150cce579876134c078ff91d413d57ffca0162b279925db47f79a504e1  zmac.zip" | sha256sum -c -
+          mkdir zmac
+          unzip -q zmac.zip -d zmac
+          make -C zmac/src YACC="bison -y"
+          echo "$PWD/zmac/src" >> "$GITHUB_PATH"
+
       # The build commands are in each application's app.json.
       - name: Build the applications
         run: python3 tools/release_assets.py build

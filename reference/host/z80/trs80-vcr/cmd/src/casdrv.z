@@ -1,0 +1,556 @@
+; casdrv.z — CASDRV/CMD, the installer for the TRS-80 Model I virtual cassette
+; Copyright (C) 2026 Piers Finlayson <piers@piers.rocks>
+;
+; DustyBoot launches this with Level II BASIC served from RAM slot 0 and not
+; yet initialised.  It finds One ROM and its pipes, copies the driver to the
+; top of RAM, points Level II's cassette routines at it, and starts BASIC with
+; the top of memory below the driver.
+;
+; A failure leaves the ROM unpatched.  The error is displayed, and a key
+; starts BASIC with all of memory.  Where Level II's cassette routines don't
+; hold the bytes expected, or One ROM can't be returned to serving BASIC,
+; there is no BASIC to start, and the installer stops.
+
+SESSION_TIMEOUT     equ 15              ; wait ticks for HELLO, about 6s
+SESSION_RECOVERIES  equ 5               ; RBCP failures before giving up
+
+; The version, shown on screen.  A macro rather than an equ because it expands
+; to text.
+APP_VERSION macro
+        defb    "0.1.0"
+        endm
+
+        include rbcp_config.z
+        include rbcp_defs.z
+        include casdrv_defs.z
+        include driver_syms.z
+
+        assert CONFIG_ROM_BASE == 0     ; a CPU address is a slot offset
+
+LINE_TITLE          equ SCREEN
+LINE_STATUS         equ SCREEN+2*SCREEN_WIDTH
+LINE_ERROR          equ SCREEN+3*SCREEN_WIDTH
+LINE_PROMPT         equ SCREEN+5*SCREEN_WIDTH
+
+PIPE_NONE           equ $FF
+JP_OPCODE           equ $C3
+
+; Each entry: the routine's address, the driver's entry point as an offset,
+; then the routine's first three bytes.
+ENTRY_SIZE          equ 7
+ENTRY_COUNT         equ 5
+
+; Above DustyBoot's loader at $5C00-$5FFF.  The stack is below it.
+        org     $6000
+
+start:
+        di
+        ld      a,REFRESH_PAGE
+        ld      i,a
+        ld      a,(SLOT_CHECK)
+        ld      (sess_basic),a
+        call    cls
+        ld      hl,s_title
+        ld      de,LINE_TITLE
+        call    print
+
+        call    check_rom
+        jp      c,rom_differs
+
+        ld      hl,s_finding
+        ld      de,LINE_STATUS
+        call    print_line
+        ld      a,SESSION_RECOVERIES
+        ld      (fd_tries),a
+find_again:
+        call    find_device
+        jr      nc,found
+        ld      de,s_no_device
+        or      a
+        sbc     hl,de
+        add     hl,de                   ; leaves Z
+        jp      nz,failed
+        call    sess_recover
+        ld      hl,fd_tries
+        dec     (hl)
+        jr      nz,find_again
+        ld      hl,s_no_device
+        jp      failed
+found:
+
+        ld      hl,s_hello
+        ld      de,LINE_STATUS
+        call    print_line
+        call    hello
+        jr      nc,hello_ok
+        cp      TX_ERR_NO_REPLY
+        ld      hl,s_no_device
+        jp      nz,failed
+        ld      hl,s_no_server
+        ld      de,LINE_ERROR
+        call    print_line
+        ld      a,1
+        ld      (warned),a
+hello_ok:
+
+        call    find_top
+        call    install_driver
+
+        xor     a
+        call    poke_rom
+        jr      nc,patched
+        call    sess_recover
+        ld      a,1
+        call    poke_rom                ; put the ROM back as it was
+        ld      hl,s_patch_failed
+        jp      failed
+
+patched:
+        ld      a,(warned)
+        or      a
+        jr      z,patched_quiet
+        ld      hl,s_installed
+        ld      de,LINE_PROMPT
+        call    print
+        call    wait_key
+patched_quiet:
+        ld      hl,(drv_base)
+        dec     hl
+        jp      cold_start
+
+; ---------------------------------------------------------------------------
+; failed — display an error and start BASIC with all of memory
+; In:       HL = the error
+; ---------------------------------------------------------------------------
+failed:
+        ld      de,LINE_ERROR
+        call    print_line
+        call    sess_recover
+        call    check_rom
+        jr      c,not_basic
+        ld      hl,s_not_installed
+        ld      de,LINE_PROMPT
+        call    print
+        call    wait_key
+        call    find_top
+        jp      cold_start
+
+; ---------------------------------------------------------------------------
+; rom_differs — stop, for a cassette routine that doesn't hold the bytes
+;               expected
+; In:       HL = the routine's address
+; ---------------------------------------------------------------------------
+rom_differs:
+        push    hl
+        ld      hl,s_rom_differs
+        ld      de,LINE_ERROR
+        call    print
+        pop     hl
+        call    print_hex4
+        ; fall through
+
+not_basic:
+        ld      hl,s_turn_off
+        ld      de,LINE_PROMPT
+        call    print
+        jr      $
+
+; ---------------------------------------------------------------------------
+; check_rom — whether each cassette routine holds the bytes expected
+; Out:      carry clear, or carry set and HL = the first that doesn't
+; Clobbers: AF, B, DE, HL, IX
+; ---------------------------------------------------------------------------
+check_rom:
+        ld      ix,rom_entries
+        ld      b,ENTRY_COUNT
+cr_entry:
+        ld      l,(ix+0)
+        ld      h,(ix+1)
+        ld      a,(hl)
+        cp      (ix+4)
+        jr      nz,cr_differs
+        inc     hl
+        ld      a,(hl)
+        cp      (ix+5)
+        jr      nz,cr_differs
+        inc     hl
+        ld      a,(hl)
+        cp      (ix+6)
+        jr      nz,cr_differs
+        ld      de,ENTRY_SIZE
+        add     ix,de
+        djnz    cr_entry
+        or      a
+        ret
+cr_differs:
+        ld      l,(ix+0)
+        ld      h,(ix+1)
+        scf
+        ret
+
+; ---------------------------------------------------------------------------
+; find_device — find One ROM and the pipes to cassette_server.py
+; Out:      carry clear and sess_pipe_out and sess_pipe_in set, or carry set
+;           and HL = the error.  The session may be open after a failure.
+; Clobbers: AF, BC, DE, HL
+;
+; The pipes are the lowest pipe that sends and the lowest that receives.
+; Their far end isn't checked.
+; ---------------------------------------------------------------------------
+find_device:
+        call    rbcp_reset
+        call    sess_open
+        jr      c,fd_no_device
+        call    rbcp_check_protocol_version
+        jr      nc,fd_version_ok
+        cp      RBCP_ERR_VERSION
+        jr      nz,fd_no_device
+        ld      hl,s_version
+        scf
+        ret
+fd_version_ok:
+        call    rbcp_cmd_get_pipe_cap
+        jr      c,fd_no_device
+        ld      a,(RBCP_DATA_ADDR+RBCP_PIPE_CAP_COUNT)
+        ld      (pipe_count),a
+        ld      a,PIPE_NONE
+        ld      (sess_pipe_out),a
+        ld      (sess_pipe_in),a
+        xor     a
+        ld      (pipe_index),a
+fd_pipe:
+        ld      a,(pipe_count)
+        ld      b,a
+        ld      a,(pipe_index)
+        cp      b
+        jr      nc,fd_scanned
+        call    rbcp_cmd_get_pipe_info
+        jr      c,fd_next
+        ld      a,(RBCP_DATA_ADDR+RBCP_PIPE_INFO_FLAGS)
+        ld      b,a
+        ld      a,(pipe_index)
+        ld      c,a
+        bit     0,b                     ; RBCP_PIPE_FLAG_OUT
+        jr      z,fd_in
+        ld      hl,sess_pipe_out
+        call    fd_take
+fd_in:
+        bit     1,b                     ; RBCP_PIPE_FLAG_IN
+        jr      z,fd_next
+        ld      hl,sess_pipe_in
+        call    fd_take
+fd_next:
+        ld      hl,pipe_index
+        inc     (hl)
+        jr      fd_pipe
+
+fd_scanned:
+        call    sess_close
+        ld      hl,s_no_pipe_out
+        ld      a,(sess_pipe_out)
+        cp      PIPE_NONE
+        scf
+        ret     z
+        ld      hl,s_no_pipe_in
+        ld      a,(sess_pipe_in)
+        cp      PIPE_NONE
+        scf
+        ret     z
+        or      a
+        ret
+
+fd_no_device:
+        ld      hl,s_no_device
+        scf
+        ret
+
+; fd_take — store pipe C at HL where none is stored there yet.  Clobbers A.
+fd_take:
+        ld      a,(hl)
+        cp      PIPE_NONE
+        ret     nz
+        ld      (hl),c
+        ret
+
+        assert RBCP_PIPE_FLAG_OUT == $01
+        assert RBCP_PIPE_FLAG_IN == $02
+
+; ---------------------------------------------------------------------------
+; hello — whether cassette_server.py answers HELLO
+; Out:      carry clear, or carry set and A = an RBCP error or
+;           TX_ERR_NO_REPLY
+; Clobbers: AF, BC, DE, HL
+; ---------------------------------------------------------------------------
+hello:
+        ld      hl,hello_frame
+        ld      de,hello_reply
+        ld      c,2
+        call    exchange
+        ret     c
+        cp      2
+        jr      nz,hello_wrong
+        ld      hl,(hello_reply)
+        ld      de,CAS_HELLO_REPLY
+        or      a
+        sbc     hl,de
+        ret     z
+hello_wrong:
+        ld      a,TX_ERR_NO_REPLY
+        scf
+        ret
+
+; ---------------------------------------------------------------------------
+; find_top — the top of RAM, 16, 32 or 48KB
+; Out:      HL = the highest RAM address
+; Clobbers: AF, B
+;
+; Each candidate's byte is inverted, read back and put back.
+; ---------------------------------------------------------------------------
+find_top:
+        ld      hl,$FFFF
+        call    is_ram
+        ret     z
+        ld      hl,$BFFF
+        call    is_ram
+        ret     z
+        ld      hl,$7FFF
+        ret
+
+; is_ram — Z set where HL is RAM.  Clobbers AF, B.
+is_ram:
+        ld      a,(hl)
+        ld      b,a
+        cpl
+        ld      (hl),a
+        cp      (hl)
+        ld      (hl),b
+        ret
+
+; ---------------------------------------------------------------------------
+; install_driver — copy the driver below HL, relocate it and store its
+;                  variables
+; In:       HL = the highest RAM address
+; Out:      drv_base set
+; Clobbers: AF, BC, DE, HL
+; ---------------------------------------------------------------------------
+install_driver:
+        inc     hl
+        ld      de,DRIVER_END
+        or      a
+        sbc     hl,de
+        ld      (drv_base),hl
+        ex      de,hl
+        ld      hl,drv_image
+        ld      bc,DRIVER_CODE_END
+        ldir
+
+        ; BC = base, DE = the address being relocated, HL = the table
+        ld      bc,(drv_base)
+        ld      d,b
+        ld      e,c
+        ld      hl,drv_reloc
+id_next:
+        ld      a,(hl)
+        inc     hl
+        or      a
+        jr      z,id_pipes
+        push    hl
+        ld      l,a
+        ld      h,0
+        add     hl,de
+        ex      de,hl
+        pop     hl
+        cp      RELOC_SKIP
+        jr      z,id_next
+        ex      de,hl
+        ld      a,(hl)
+        add     a,c
+        ld      (hl),a
+        inc     hl
+        ld      a,(hl)
+        adc     a,b
+        ld      (hl),a
+        dec     hl
+        ex      de,hl
+        jr      id_next
+
+id_pipes:
+        ld      hl,DRIVER_PIPE_OUT
+        add     hl,bc
+        ld      a,(sess_pipe_out)
+        ld      (hl),a
+        ld      hl,DRIVER_PIPE_IN
+        add     hl,bc
+        ld      a,(sess_pipe_in)
+        ld      (hl),a
+        ld      hl,DRIVER_BASIC
+        add     hl,bc
+        ld      a,(sess_basic)
+        ld      (hl),a
+        ld      hl,DRIVER_SEQ
+        add     hl,bc
+        ld      a,(tx_seq)
+        ld      (hl),a
+        ret
+
+RELOC_SKIP          equ 255             ; see tools/reloc.py
+
+; ---------------------------------------------------------------------------
+; poke_rom — patch the cassette routines to jump to the driver, or put them
+;            back
+; In:       A = 0 to patch, 1 to put back
+; Out:      carry clear, or carry set and A = an RBCP error
+; Clobbers: AF, BC, DE, HL, IX
+;
+; The SLOT_POKEs write slot 0 while the session runs in slot 1, so nothing
+; the CPU could be executing changes under it.
+; ---------------------------------------------------------------------------
+poke_rom:
+        ld      (restoring),a
+        call    sess_open
+        ret     c
+        ld      ix,rom_entries
+        ld      b,ENTRY_COUNT
+pr_entry:
+        push    bc
+        ld      a,(restoring)
+        or      a
+        jr      z,pr_jump
+        push    ix
+        pop     de
+        ld      hl,4
+        add     hl,de
+        ex      de,hl
+        jr      pr_poke
+pr_jump:
+        ld      a,JP_OPCODE
+        ld      (jp_buf),a
+        ld      l,(ix+2)
+        ld      h,(ix+3)
+        ld      de,(drv_base)
+        add     hl,de
+        ld      (jp_buf+1),hl
+        ld      de,jp_buf
+pr_poke:
+        ld      l,(ix+0)
+        ld      h,(ix+1)
+        call    poke3
+        pop     bc
+        ret     c
+        ld      de,ENTRY_SIZE
+        add     ix,de
+        djnz    pr_entry
+        jp      sess_close
+
+; poke3 — SLOT_POKE the three bytes at DE to slot 0 from HL.  Out as
+; rbcp_cmd_slot_poke.  Clobbers AF, BC, DE, HL.
+poke3:
+        ld      b,3
+p3_byte:
+        push    bc
+        push    de
+        push    hl
+        ld      a,(de)
+        ld      e,0
+        ld      c,BASIC_SLOT
+        call    rbcp_cmd_slot_poke
+        pop     hl
+        pop     de
+        pop     bc
+        ret     c
+        inc     hl
+        inc     de
+        djnz    p3_byte
+        ret
+
+; ---------------------------------------------------------------------------
+; cold_start — Level II BASIC's cold start, with the top of memory set
+; In:       HL = the highest address BASIC may use
+;
+; Level II's own initialisation runs from a copy here, because the code after
+; it in the ROM asks MEMORY SIZE.  The copy ends by jumping to where Level II
+; takes the top of memory in HL.  Nothing on this path writes above HL.
+; ---------------------------------------------------------------------------
+cold_start:
+        di
+        ld      (cold_top+1),hl
+        xor     a
+        out     (PORT_CASSETTE),a
+        ld      hl,L2_DCB_ROM
+        ld      de,L2_DCB_RAM
+        ld      bc,L2_DCB_LEN
+        ldir
+        ld      b,L2_ZERO_LEN
+cs_zero:
+        ld      (de),a
+        inc     de
+        djnz    cs_zero
+        ld      hl,L2_INIT
+        ld      de,cold_init
+        ld      bc,L2_INIT_LEN
+        ldir
+        jp      cold_init
+
+cold_init:
+        defs    L2_INIT_LEN
+cold_top:
+        ld      hl,0
+        jp      L2_SET_TOP
+
+; ---------------------------------------------------------------------------
+; Data
+; ---------------------------------------------------------------------------
+rom_entries:
+        defw    L2_MOTOR_OFF,DRIVER_MOTOR_OFF
+        defb    $E5,$21,$00
+        defw    L2_READ_BYTE,DRIVER_READ_BYTE
+        defb    $C5,$E5,$06
+        defw    L2_WRITE_BYTE,DRIVER_WRITE_BYTE
+        defb    $E5,$C5,$D5
+        defw    L2_WRITE_LEADER,DRIVER_WRITE_LEADER
+        defb    $06,$FF,$AF
+        defw    L2_READ_LEADER,DRIVER_READ_LEADER
+        defb    $E5,$AF,$CD
+
+hello_frame:    defb 0,0,CAS_HELLO,0,0,0
+
+s_title:        defb "CASDRV "
+        APP_VERSION
+        defb " - ONE ROM USB CASSETTE",0
+s_finding:      defb "CONNECTING TO ONE ROM",0
+s_hello:        defb "CONNECTING TO CASSETTE SERVER",0
+s_no_device:    defb "ONE ROM NOT FOUND",0
+s_version:      defb "ONE ROM REQUIRES RBCP 0.1.2+",0
+s_no_pipe_out:  defb "NO ONE ROM OUTPUT PIPE",0
+s_no_pipe_in:   defb "NO ONE ROM INPUT PIPE",0
+s_no_server:    defb "CASSETTE SERVER NOT RESPONDING",0
+s_patch_failed: defb "ROM PATCH FAILED",0
+s_rom_differs:  defb "ROM MISMATCH AT ",0
+s_installed:    defb "INSTALLED - PRESS A KEY",0
+s_not_installed: defb "NOT INSTALLED - PRESS A KEY",0
+s_turn_off:     defb "POWER CYCLE THE SYSTEM",0
+
+drv_image:
+        incbin  driver_0.cim
+drv_reloc:
+        incbin  driver_reloc.bin
+
+        include rbcp.z
+        include session.z
+        include screen.z
+
+; Variables
+drv_base:       defw 0
+pipe_count:     defb 0
+fd_tries:       defb 0
+pipe_index:     defb 0
+restoring:      defb 0
+warned:         defb 0                  ; an error is displayed for the user to read
+jp_buf:         defs 3
+hello_reply:    defw 0
+        include rbcp_vars.z
+
+; Below the driver on a 16KB machine
+        assert $ <= $8000-DRIVER_END
+
+        end     start
