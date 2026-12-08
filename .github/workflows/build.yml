@@ -392,8 +392,8 @@ jobs:
       - name: Fetch the keyboard ROM
         run: |
           mkdir -p "$RUNNER_TEMP/amiga-roms"
-          curl -sSLo "$RUNNER_TEMP/amiga-roms/6570-036" \
-            https://raw.githubusercontent.com/Abdess/retrobios/main/bios/Commodore/Amiga/6570-036.rom
+          curl -sSfLo "$RUNNER_TEMP/amiga-roms/6570-036" \
+            https://raw.githubusercontent.com/Abdess/retrobios/f51802ab31570675f8a5fd1d846b79d869538075/bios/Commodore/Amiga/6570-036.rom
           echo "83b21d0c8b93fc9b9b3b287fde4ec8f3badac5a2  $RUNNER_TEMP/amiga-roms/6570-036" \
             | sha1sum -c -
 
@@ -621,10 +621,10 @@ jobs:
       - name: Fetch the machine ROMs
         run: |
           roms="$RUNNER_TEMP/apple2-roms"
-          base=https://raw.githubusercontent.com/Abdess/retrobios/13c561888d4d0cc2f8e00e53fe91405cc09ab7f1/bios/Apple/Apple%20II
+          base=https://raw.githubusercontent.com/Abdess/retrobios/f51802ab31570675f8a5fd1d846b79d869538075/bios/Apple/Apple%20II
           mkdir -p "$roms"
           for z in apple2p apple2e; do
-              curl -sSLo "$RUNNER_TEMP/$z.zip" "$base/$z.zip"
+              curl -sSfLo "$RUNNER_TEMP/$z.zip" "$base/$z.zip"
               unzip -qoj "$RUNNER_TEMP/$z.zip" -d "$roms"
           done
           cd "$roms"
@@ -1290,11 +1290,11 @@ jobs:
           echo "ebbc33805acd104cd6ddc0e81e17bb7a813ca566  $RUNNER_TEMP/c64.zip" | sha1sum -c -
           unzip -qoj "$RUNNER_TEMP/c64.zip" \
             906114-01.u17 901225-01.u5 901226-01.u3 901227-03.u4 -d "$roms"
-          base=https://raw.githubusercontent.com/Abdess/retrobios/main/bios/Commodore/VIC-20
-          curl -sSLo "$roms/901486-01.ue11" "$base/basic.bin"
-          curl -sSLo "$roms/901460-03.ud7"  "$base/characters-english.bin"
-          curl -sSLo "$roms/901486-06.ue12" "$base/kernel-ntsc.bin"
-          curl -sSLo "$roms/901486-07.ue12" "$base/kernel-pal.bin"
+          base=https://raw.githubusercontent.com/Abdess/retrobios/f51802ab31570675f8a5fd1d846b79d869538075/bios/Commodore/C128/vice/VIC20
+          curl -sSfLo "$roms/901486-01.ue11" "$base/basic-901486-01.bin"
+          curl -sSfLo "$roms/901460-03.ud7"  "$base/chargen-901460-03.bin"
+          curl -sSfLo "$roms/901486-06.ue12" "$base/kernal.901486-06.bin"
+          curl -sSfLo "$roms/901486-07.ue12" "$base/kernal.901486-07.bin"
           cd "$roms"
           sha1sum -c - <<'EOF'
           efb315f560b6f72444b8f0b2ca4b0ccbcd144a1b  906114-01.u17
@@ -1420,7 +1420,7 @@ jobs:
           echo "9f6ec3150cce579876134c078ff91d413d57ffca0162b279925db47f79a504e1  zmac.zip" | sha256sum -c -
           mkdir zmac
           unzip -q zmac.zip -d zmac
-          make -C zmac/src YACC="bison -y"
+          make -C zmac/src YACC="bison -y" CFLAGS=-std=gnu17
           echo "$PWD/zmac/src" >> "$GITHUB_PATH"
 
       - name: Build trs80-vcr-cmd
@@ -1449,14 +1449,14 @@ jobs:
           echo "9f6ec3150cce579876134c078ff91d413d57ffca0162b279925db47f79a504e1  zmac.zip" | sha256sum -c -
           mkdir zmac
           unzip -q zmac.zip -d zmac
-          make -C zmac/src YACC="bison -y"
+          make -C zmac/src YACC="bison -y" CFLAGS=-std=gnu17
           echo "$PWD/zmac/src" >> "$GITHUB_PATH"
 
       # trs80l2.zip holds Level II v1.2 and v1.3.  run.sh checks each ROM's CRC.
       - name: Fetch the machine ROMs
         run: |
           roms="$RUNNER_TEMP/trs80-roms"
-          base=https://raw.githubusercontent.com/Abdess/retrobios/00174538b243c0bcaaa6d3d82947e23f146aea57/bios
+          base=https://raw.githubusercontent.com/Abdess/retrobios/f51802ab31570675f8a5fd1d846b79d869538075/bios
           mkdir -p "$roms"
           curl -sSfLo "$roms/trs80l2.zip" "$base/Arcade/MAME/trs80l2.zip"
           curl -sSfLo "$roms/trs80.zip" "$base/Tandy/TRS-80/trs80.zip"
@@ -1524,7 +1524,7 @@ jobs:
           echo "9f6ec3150cce579876134c078ff91d413d57ffca0162b279925db47f79a504e1  zmac.zip" | sha256sum -c -
           mkdir zmac
           unzip -q zmac.zip -d zmac
-          make -C zmac/src YACC="bison -y"
+          make -C zmac/src YACC="bison -y" CFLAGS=-std=gnu17
           echo "$PWD/zmac/src" >> "$GITHUB_PATH"
 
       - name: Build trs80-vcr-rom
@@ -1556,14 +1556,14 @@ jobs:
           echo "9f6ec3150cce579876134c078ff91d413d57ffca0162b279925db47f79a504e1  zmac.zip" | sha256sum -c -
           mkdir zmac
           unzip -q zmac.zip -d zmac
-          make -C zmac/src YACC="bison -y"
+          make -C zmac/src YACC="bison -y" CFLAGS=-std=gnu17
           echo "$PWD/zmac/src" >> "$GITHUB_PATH"
 
       # trs80l2.zip holds Level II v1.2 and v1.3.  run.sh checks each ROM's CRC.
       - name: Fetch the machine ROMs
         run: |
           roms="$RUNNER_TEMP/trs80-roms"
-          base=https://raw.githubusercontent.com/Abdess/retrobios/00174538b243c0bcaaa6d3d82947e23f146aea57/bios
+          base=https://raw.githubusercontent.com/Abdess/retrobios/f51802ab31570675f8a5fd1d846b79d869538075/bios
           mkdir -p "$roms"
           curl -sSfLo "$roms/trs80l2.zip" "$base/Arcade/MAME/trs80l2.zip"
           curl -sSfLo "$roms/trs80.zip" "$base/Tandy/TRS-80/trs80.zip"

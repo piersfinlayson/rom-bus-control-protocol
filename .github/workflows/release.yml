@@ -51,7 +51,7 @@ jobs:
           echo "9f6ec3150cce579876134c078ff91d413d57ffca0162b279925db47f79a504e1  zmac.zip" | sha256sum -c -
           mkdir zmac
           unzip -q zmac.zip -d zmac
-          make -C zmac/src YACC="bison -y"
+          make -C zmac/src YACC="bison -y" CFLAGS=-std=gnu17
           echo "$PWD/zmac/src" >> "$GITHUB_PATH"
 
       # The build commands are in each application's app.json.
