@@ -2,7 +2,7 @@
 
 Substantive changes to the specification are documented in this file.
 
-## v0.1.5 - UNRELEASED
+## v0.1.5 - 2026-12-11
 
 - Add GET_SERVED_SLOT_INFO, which reports the active slot and the flash slot loaded into it. Additive
 - Correct GET_BOOT_SLOT_INFO's description. A host doesn't always know what it has loaded since boot, because the active slot can also change through another interface on the device. Clarification only

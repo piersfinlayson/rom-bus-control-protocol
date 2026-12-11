@@ -1,13 +1,13 @@
-# TRS-80 Model I One Virtual Cassette Recorder
+# TRS-80 Model I Virtual Cassette Recorder - CMD Version
 
 Replaces the TRS-80's traditional cassette recorder with a PC/Mac/Linux
 machine plugged into your RBCP capable ROM emulator's USB port. It is faster,
-more reliable and more convient than a real cassette recorder.
+more reliable and more convenient than a real cassette recorder.
 
 There are two parts:
 - `CASDRV` runs on the TRS-80 and redirects Level II BASIC's cassette routines
   to use One ROM's USB port as the file transport.
-- `cassette_server.py` runs on the USB host and serving .CAS files.
+- `cassette_server.py` runs on the USB host and serves .CAS files.
 
 It supports all Level II BASIC's cassette commands: `CLOAD`, `CLOAD?`,
 `CSAVE`, `SYSTEM`, `INPUT#-1`, `PRINT#-1`.
@@ -28,7 +28,7 @@ One ROM for the TRS-80 is with
 ./cassette_server.py --save saved-files /dev/ttyACM0 first.cas second.cas
 ```
 
-`cassette_server.py` creates a virutal cassette with the files provided and serves
+`cassette_server.py` creates a virtual cassette with the files provided and serves
 it as a loop.
 
 `CSAVE` and `PRINT#-1` write a new file to the --save directory.  It is
